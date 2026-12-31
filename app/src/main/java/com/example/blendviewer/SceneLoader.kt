@@ -281,8 +281,28 @@ object SceneLoader {
             val lname2 = name.lowercase()
             if (best == null && SEE_THROUGH_WORDS.any { it in lname2 }) seeThrough = true
             if (tree != null && nodesOfTree(tree).any { idname(it) == "ShaderNodeBsdfGlass" } && best == null) seeThrough = true
-            val linearColor = tint ?: defaultColor ?: viewportColor
-            val color = linearColor?.let { toSrgb(it) } ?: pastel(name)
+            // Nothing usable from Base Color: try the material's name (eye materials often say
+            // "Iris (Dark Brown)", "Sclera"), then any color node in the whole shader.
+            var source = ""
+            var color: FloatArray? = null
+            if (best == null && tint == null && defaultColor == null) {
+                color = colorFromName(lname2)
+                if (color != null) source = " (from material name)"
+                if (color == null && tree != null) {
+                    val nodes = bf.listWithAddresses(tree.sub("nodes"))
+                    val found = ArrayList<Pair<Float, FloatArray>>()
+                    collectTints(nodes.map { it.first }.toSet(), nodes.toMap(), bf.listItems(tree.sub("links")), 0f, 0, found)
+                    found.maxByOrNull { it.first }?.takeIf { it.first > -2f }?.let {
+                        color = toSrgb(it.second)
+                        source = " (color node in shader)"
+                    }
+                }
+            }
+            if (color == null) {
+                val linearColor = tint ?: defaultColor ?: viewportColor
+                color = linearColor?.let { toSrgb(it) }
+            }
+            val finalColor = color ?: pastel(name)
 
             val info = StringBuilder()
             info.append(name).append(" → ")
@@ -296,9 +316,9 @@ object SceneLoader {
             if (best != null && best.target.isNotEmpty()) info.append("\n    (chosen image feeds: ").append(best.target).append(")")
             if (maskMode) info.append("\n    (used as a mask with the tint color)")
             if (seeThrough) info.append("\n    (see-through: not drawn)")
-            info.append("\n    color: ").append(color.joinToString(", ") { "%.2f".format(it) })
-            info.append(if (guessedHair) " (no tint found: default hair color)" else if (tint != null) " (tint from nodes)" else if (defaultColor != null) " (Base Color)" else if (viewportColor != null) " (viewport)" else " (auto)")
-            return SceneMaterial(name, color, texture, alphaClip, maskMode, seeThrough, info.toString())
+            info.append("\n    color: ").append(finalColor.joinToString(", ") { "%.2f".format(it) })
+            info.append(if (source.isNotEmpty()) source else if (guessedHair) " (no tint found: default hair color)" else if (tint != null) " (tint from nodes)" else if (defaultColor != null) " (Base Color)" else if (viewportColor != null) " (viewport)" else " (auto)")
+            return SceneMaterial(name, finalColor, texture, alphaClip, maskMode, seeThrough, info.toString())
         }
 
         fun idname(node: SView) = node.str("idname") ?: ""
@@ -314,6 +334,27 @@ object SceneLoader {
                 for (l in links) if (l.ptr("tonode") == a) queue.add(l.ptr("fromnode"))
             }
             return seen
+        }
+
+        /** Screen (sRGB) color suggested by words in a material name, for eyes. */
+        fun colorFromName(n: String): FloatArray? {
+            if ("sclera" in n || "eyewhite" in n || "eye_white" in n) return floatArrayOf(0.88f, 0.85f, 0.82f)
+            val isEye = "iris" in n || "eye" in n || "pupil" in n
+            if (!isEye) return null
+            return when {
+                "dark brown" in n || "darkbrown" in n -> floatArrayOf(0.22f, 0.13f, 0.07f)
+                "hazel" in n -> floatArrayOf(0.45f, 0.33f, 0.16f)
+                "amber" in n -> floatArrayOf(0.62f, 0.42f, 0.14f)
+                "brown" in n -> floatArrayOf(0.36f, 0.22f, 0.11f)
+                "blue" in n -> floatArrayOf(0.25f, 0.45f, 0.70f)
+                "green" in n -> floatArrayOf(0.30f, 0.50f, 0.30f)
+                "grey" in n || "gray" in n -> floatArrayOf(0.50f, 0.54f, 0.58f)
+                "black" in n -> floatArrayOf(0.08f, 0.06f, 0.05f)
+                "red" in n -> floatArrayOf(0.60f, 0.12f, 0.10f)
+                "pupil" in n -> floatArrayOf(0.03f, 0.03f, 0.03f)
+                "iris" in n -> floatArrayOf(0.30f, 0.20f, 0.12f)
+                else -> null
+            }
         }
 
         fun nodesOfTree(tree: SView): List<SView> = bf.listItems(tree.sub("nodes"))
