@@ -17,6 +17,8 @@ class SceneMaterial(
     val alphaClip: Boolean,
     /** The texture is a mask (e.g. hair ATOS): draw [color], use the red channel as alpha. */
     val maskMode: Boolean = false,
+    /** See-through surface (glass, cornea): not drawn, so it doesn't hide what's behind it. */
+    val hidden: Boolean = false,
     /** Human-readable summary of how the texture was chosen (shown in the Materials panel). */
     val info: String = "",
 )
@@ -82,6 +84,8 @@ object SceneLoader {
     private val GOOD = arrayOf(
         "base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.", "albd", "albm", "alba", "_alb",
     )
+
+    private val SEE_THROUGH_WORDS = arrayOf("glass", "cornea", "tearline", "tear_line", "eye_occlusion", "eyeocclusion")
 
     private val HAIR_WORDS = arrayOf("hair", "lash", "brow", "beard", "fur")
 
@@ -199,6 +203,7 @@ object SceneLoader {
             if (!viewportIsDefault && vr + vg + vb > 0.02f) viewportColor = floatArrayOf(vr, vg, vb)
 
             var alphaLinked = false
+            var seeThrough = false
             val candidates = ArrayList<Candidate>()
             val tree = if (mat.int("use_nodes") != 0) bf.viewAt(mat.ptr("nodetree")) else null
             if (tree != null) {
@@ -223,7 +228,17 @@ object SceneLoader {
                         }
                     }
                     val alpha = sockets.firstOrNull { it.second.str("name") == "Alpha" }
-                    if (alpha != null) alphaLinked = links.any { it.ptr("tosock") == alpha.first }
+                    if (alpha != null) {
+                        alphaLinked = links.any { it.ptr("tosock") == alpha.first }
+                        if (!alphaLinked) socketFloat(alpha.second)?.let { if (it < 0.5f) seeThrough = true }
+                    }
+                    val transmission = sockets.firstOrNull {
+                        val n = it.second.str("name")
+                        n == "Transmission" || n == "Transmission Weight"
+                    }
+                    if (transmission != null && links.none { it.ptr("tosock") == transmission.first }) {
+                        socketFloat(transmission.second)?.let { if (it >= 0.5f) seeThrough = true }
+                    }
                 }
 
                 // Every image texture node is a candidate; score them by name, by the
@@ -263,6 +278,9 @@ object SceneLoader {
             val blend = mat.int("blend_method")
             val alphaClip = maskMode || alphaLinked || (mat.has("blend_method") && blend != 0)
             val texture = best?.let { loadImage(it.image) }
+            val lname2 = name.lowercase()
+            if (best == null && SEE_THROUGH_WORDS.any { it in lname2 }) seeThrough = true
+            if (tree != null && nodesOfTree(tree).any { idname(it) == "ShaderNodeBsdfGlass" } && best == null) seeThrough = true
             val linearColor = tint ?: defaultColor ?: viewportColor
             val color = linearColor?.let { toSrgb(it) } ?: pastel(name)
 
@@ -277,9 +295,10 @@ object SceneLoader {
             }
             if (best != null && best.target.isNotEmpty()) info.append("\n    (chosen image feeds: ").append(best.target).append(")")
             if (maskMode) info.append("\n    (used as a mask with the tint color)")
+            if (seeThrough) info.append("\n    (see-through: not drawn)")
             info.append("\n    color: ").append(color.joinToString(", ") { "%.2f".format(it) })
             info.append(if (guessedHair) " (no tint found: default hair color)" else if (tint != null) " (tint from nodes)" else if (defaultColor != null) " (Base Color)" else if (viewportColor != null) " (viewport)" else " (auto)")
-            return SceneMaterial(name, color, texture, alphaClip, maskMode, info.toString())
+            return SceneMaterial(name, color, texture, alphaClip, maskMode, seeThrough, info.toString())
         }
 
         fun idname(node: SView) = node.str("idname") ?: ""
@@ -295,6 +314,15 @@ object SceneLoader {
                 for (l in links) if (l.ptr("tonode") == a) queue.add(l.ptr("fromnode"))
             }
             return seen
+        }
+
+        fun nodesOfTree(tree: SView): List<SView> = bf.listItems(tree.sub("nodes"))
+
+        /** The number stored on a float socket, if it is one. */
+        fun socketFloat(sock: SView): Float? {
+            val dv = bf.viewAt(sock.ptr("default_value")) ?: return null
+            if (dv.def.name != "bNodeSocketValueFloat") return null
+            return dv.float("value")
         }
 
         /** The color value stored on a socket, if it's a color socket. */

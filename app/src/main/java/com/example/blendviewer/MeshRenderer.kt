@@ -162,6 +162,7 @@ class MeshRenderer : GLSurfaceView.Renderer {
         val s = drawScene ?: return
         for (b in s.batches) {
             val mat = s.materials.getOrNull(b.material)
+            if (mat?.hidden == true) continue
             val c = mat?.color ?: floatArrayOf(0.75f, 0.75f, 0.75f)
             GLES30.glUniform3f(uColor, c[0], c[1], c[2])
             val tex = textures.getOrElse(b.material) { 0 }
