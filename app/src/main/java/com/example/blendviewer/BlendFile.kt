@@ -40,7 +40,13 @@ class BlendFile private constructor(
     private var addresses = LongArray(4096)
     private var lengths = LongArray(4096)
     private var offsets = LongArray(4096)
+    private var owners = IntArray(4096)
     private val byAddress = HashMap<Long, Int>()
+    /** Addresses used by more than one block (Blender reuses memory between IDs). */
+    private val duplicates = HashMap<Long, MutableList<Int>>()
+    private var currentOwner = -1
+    /** ID block whose data pointer lookups should prefer; -1 for none. */
+    private var scopeOwner = -1
 
     lateinit var sdna: Sdna
         private set
@@ -53,20 +59,54 @@ class BlendFile private constructor(
             addresses = addresses.copyOf(n)
             lengths = lengths.copyOf(n)
             offsets = offsets.copyOf(n)
+            owners = owners.copyOf(n)
         }
+        // Data blocks belong to the most recent ID block (2-letter code) before them.
+        if (code and 0xFFFF == 0 && code != 0) currentOwner = blockCount
         codes[blockCount] = code
         sdnaIndex[blockCount] = sdnaNr
         addresses[blockCount] = old
         lengths[blockCount] = len
         offsets[blockCount] = offset
-        if (old != 0L) byAddress[old] = blockCount
+        owners[blockCount] = currentOwner
+        if (old != 0L) {
+            val prev = byAddress[old]
+            if (prev == null) {
+                byAddress[old] = blockCount
+            } else {
+                duplicates.getOrPut(old) { mutableListOf(prev) }.add(blockCount)
+            }
+        }
         blockCount++
     }
 
     fun code(i: Int) = codes[i]
     fun address(i: Int) = addresses[i]
     fun length(i: Int) = lengths[i]
-    fun blockAt(address: Long): Int = if (address == 0L) -1 else byAddress[address] ?: -1
+    fun blockAt(address: Long): Int {
+        if (address == 0L) return -1
+        if (scopeOwner >= 0) {
+            duplicates[address]?.let { list ->
+                list.firstOrNull { owners[it] == scopeOwner }?.let { return it }
+            }
+        }
+        return byAddress[address] ?: -1
+    }
+
+    /**
+     * Runs [f] with pointer lookups resolved inside the ID that owns the block at
+     * [address], the way Blender itself resolves them when loading a file.
+     */
+    fun <T> inOwnerOf(address: Long, f: () -> T): T {
+        val i = blockAt(address)
+        val prev = scopeOwner
+        if (i >= 0) scopeOwner = if (owners[i] >= 0) owners[i] else i
+        try {
+            return f()
+        } finally {
+            scopeOwner = prev
+        }
+    }
     fun structOf(i: Int): StructDef? = if (i < 0) null else sdna.structs.getOrNull(sdnaIndex[i])
 
     fun blocksWithCode(code: String): List<Int> {

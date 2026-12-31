@@ -82,8 +82,8 @@ object SceneLoader {
         fun run(): SceneMesh {
             val allObjects = bf.blocksWithCode("OB").map { bf.address(it) }
 
-            fun meshObjects(addresses: Collection<Long>): List<SView> = addresses.mapNotNull { a ->
-                bf.viewAt(a)?.takeIf { it.int("type") == OB_MESH && !isHidden(it) }
+            fun meshObjects(addresses: Collection<Long>): List<Pair<Long, SView>> = addresses.mapNotNull { a ->
+                bf.viewAt(a)?.takeIf { it.int("type") == OB_MESH && !isHidden(it) }?.let { a to it }
             }
 
             val visible = visibleObjects(bf)
@@ -98,15 +98,18 @@ object SceneLoader {
             val out = Builder()
             var shown = 0
             var failed = 0
-            for (ob in obs) {
+            var noUv = 0
+            for ((obAddr, ob) in obs) {
                 try {
-                    val me = bf.viewAt(ob.ptr("data")) ?: continue
-                    val mesh = readMesh(bf, me)
+                    val meAddr = ob.ptr("data")
+                    val me = bf.viewAt(meAddr) ?: continue
+                    val mesh = bf.inOwnerOf(meAddr) { readMesh(bf, me) }
                     if (mesh == null) {
                         failed++
                         continue
                     }
-                    val slots = materialSlots(ob, me).map { material(it) }
+                    if (mesh.uv == null) noUv++
+                    val slots = materialSlots(ob, obAddr, me, meAddr).map { material(it) }
                         .ifEmpty { listOf(material(0L)) }
                     val m = worldMatrix(bf, ob, 0)
                     val complete = appendObject(mesh, m, slots, out, batches)
@@ -123,6 +126,7 @@ object SceneLoader {
                 }
             }
             if (failed > 0) notes.add("$failed mesh object(s) couldn't be read.")
+            if (noUv > 0) notes.add("$noUv mesh object(s) have no readable UV map.")
             if (missingImages.isNotEmpty()) {
                 notes.add("${missingImages.size} texture(s) aren't packed inside the .blend file, so they can't be shown. " +
                     "In Blender, use File › External Data › Pack Resources, then save.")
@@ -141,16 +145,16 @@ object SceneLoader {
         // ------------------------------------------------------------ materials
 
         fun material(addr: Long): Int = materialIndex.getOrPut(addr) {
-            materials.add(resolveMaterial(addr))
+            materials.add(bf.inOwnerOf(addr) { resolveMaterial(addr) })
             materials.size - 1
         }
 
-        fun materialSlots(ob: SView, me: SView): List<Long> {
+        fun materialSlots(ob: SView, obAddr: Long, me: SView, meAddr: Long): List<Long> {
             val totcol = me.int("totcol")
             if (totcol <= 0) return emptyList()
-            val meshMats = bf.pointerArray(me.ptr("mat"), totcol)
-            val obMats = bf.pointerArray(ob.ptr("mat"), ob.int("totcol"))
-            val matBits = bf.byteArray(ob.ptr("matbits"), ob.int("totcol"))
+            val meshMats = bf.inOwnerOf(meAddr) { bf.pointerArray(me.ptr("mat"), totcol) }
+            val obMats = bf.inOwnerOf(obAddr) { bf.pointerArray(ob.ptr("mat"), ob.int("totcol")) }
+            val matBits = bf.inOwnerOf(obAddr) { bf.byteArray(ob.ptr("matbits"), ob.int("totcol")) }
             return List(totcol) { k ->
                 val useObject = matBits != null && k < matBits.size && matBits[k] != 0.toByte() && k < obMats.size
                 if (useObject) obMats[k] else meshMats.getOrElse(k) { 0L }
@@ -248,7 +252,7 @@ object SceneLoader {
         fun loadImage(addr: Long): Bitmap? {
             if (imageCache.containsKey(addr)) return imageCache[addr]
             val result = try {
-                decodeImage(addr)
+                bf.inOwnerOf(addr) { decodeImage(addr) }
             } catch (e: OutOfMemoryError) {
                 null
             } catch (e: Exception) {
@@ -303,6 +307,14 @@ object SceneLoader {
                 sceneAddr = bf.blocksWithCode("SC").firstOrNull()?.let { bf.address(it) } ?: 0L
             }
             val scene = bf.viewAt(sceneAddr) ?: return null
+            return bf.inOwnerOf(sceneAddr) { sceneVisibility(bf, scene) }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun sceneVisibility(bf: BlendFile, scene: SView): Set<Long>? {
+        run {
             val layer = bf.listItems(scene.sub("view_layers")).firstOrNull() ?: return null
 
             val hidden = HashSet<Long>()
@@ -319,16 +331,16 @@ object SceneLoader {
                 val coll = bf.viewAt(collAddr)
                 if (coll != null) {
                     if (coll.int("flag") and COLLECTION_HIDE_VIEWPORT != 0) return
-                    for (co in bf.listItems(coll.sub("gobject"))) result.add(co.ptr("ob"))
+                    bf.inOwnerOf(collAddr) {
+                        for (co in bf.listItems(coll.sub("gobject"))) result.add(co.ptr("ob"))
+                    }
                 }
                 for (child in bf.listItems(lc.sub("layer_collections"))) walk(child)
             }
             val master = bf.listItems(layer.sub("layer_collections")).firstOrNull() ?: return null
             walk(master)
             result.removeAll(hidden)
-            result
-        } catch (e: Exception) {
-            null
+            return result
         }
     }
 
@@ -401,11 +413,8 @@ object SceneLoader {
         fun pick(list: List<Layer>) = list.getOrElse(list[0].activeRnd) { list[0] }
         val legacyUv = ll.filter { it.type == CD_MLOOPUV }
         val genericUv = ll.filter { it.type == CD_PROP_FLOAT2 && !it.name.startsWith(".") }
-        val uv = when {
-            legacyUv.isNotEmpty() -> bf.structFieldFloats(pick(legacyUv).data, nl, "uv", 2)
-            genericUv.isNotEmpty() -> bf.floatArray(pick(genericUv).data, nl * 2)
-            else -> null
-        }
+        val uv = (if (legacyUv.isNotEmpty()) bf.structFieldFloats(pick(legacyUv).data, nl, "uv", 2) else null)
+            ?: (if (genericUv.isNotEmpty()) bf.floatArray(pick(genericUv).data, nl * 2) else null)
 
         return RawMesh(positions, faceStart, faceSize, corners, faceMat, uv)
     }
