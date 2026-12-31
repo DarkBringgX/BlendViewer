@@ -176,22 +176,22 @@ object SceneLoader {
         }
 
         /**
-         * Eye rigs often wrap the iris in a full sclera ball whose front is made transparent
-         * by its shader. We can't run that shader, so remove the sclera triangles in front of
-         * each iris instead.
+         * Eye rigs often draw the iris on the sclera ball with a shader (or hide it behind the
+         * ball's transparent front), which we can't run. Instead, paint the front of each
+         * sclera ball: triangles near the eye's axis become iris, the center becomes pupil.
          */
         fun cutScleraHoles(out: Builder) {
-            val irisMats = materials.indices.filter { "iris" in materials[it].name.lowercase() }.toSet()
             val scleraMats = materials.indices.filter { "sclera" in materials[it].name.lowercase() }.toSet()
-            if (irisMats.isEmpty() || scleraMats.isEmpty()) return
+            if (scleraMats.isEmpty()) return
+            val irisMats = materials.indices.filter { "iris" in materials[it].name.lowercase() }.toSet()
             val f = SceneMesh.FLOATS_PER_VERTEX
             val v = out.v
             val idx = out.idx
 
             fun points(mats: Set<Int>): List<FloatArray> {
                 val pts = ArrayList<FloatArray>()
-                for (b in batches) if (b.material in mats) {
-                    for (k in b.first until b.first + b.count) {
+                for (bt in batches) if (bt.material in mats) {
+                    for (k in bt.first until bt.first + bt.count) {
                         val vi = idx[k]
                         pts.add(floatArrayOf(v[vi * f], v[vi * f + 1], v[vi * f + 2]))
                     }
@@ -199,54 +199,87 @@ object SceneLoader {
                 return pts
             }
             fun mean(pts: List<FloatArray>) = FloatArray(3) { c -> (pts.sumOf { it[c].toDouble() } / pts.size).toFloat() }
-            fun dist2(a: FloatArray, b: FloatArray) = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])
+            fun len(x: Float, y: Float, z: Float) = sqrt(x * x + y * y + z * z)
 
-            val irisPts = points(irisMats)
             val scleraPts = points(scleraMats)
-            if (irisPts.isEmpty() || scleraPts.isEmpty()) return
+            if (scleraPts.isEmpty()) return
+            val irisPts = if (irisMats.isEmpty()) emptyList() else points(irisMats)
 
-            // Split into left and right eye around the middle of the irises.
-            val midX = irisPts.sumOf { it[0].toDouble() }.toFloat() / irisPts.size
-            val groups = irisPts.groupBy { it[0] < midX }.values.filter { it.isNotEmpty() }
-            val irisCenters = groups.map { mean(it) }
-            fun nearest(p: FloatArray) = irisCenters.indices.minByOrNull { dist2(p, irisCenters[it]) } ?: 0
-
-            val scleraGroups = scleraPts.groupBy { nearest(it) }
-            val eyes = irisCenters.indices.mapNotNull { e ->
-                val sp = scleraGroups[e] ?: return@mapNotNull null
-                val cs = mean(sp)
-                val ci = irisCenters[e]
-                var d = floatArrayOf(ci[0] - cs[0], ci[1] - cs[1], ci[2] - cs[2])
-                var len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
-                if (len < 1e-6f) { d = floatArrayOf(0f, -1f, 0f); len = 1f }
-                d = floatArrayOf(d[0] / len, d[1] / len, d[2] / len)
-                var r = 0f
-                for (p in groups[e]) {
-                    val rx = p[0] - cs[0]; val ry = p[1] - cs[1]; val rz = p[2] - cs[2]
-                    val along = rx * d[0] + ry * d[1] + rz * d[2]
-                    val px = rx - along * d[0]; val py = ry - along * d[1]; val pz = rz - along * d[2]
-                    r = maxOf(r, sqrt(px * px + py * py + pz * pz))
+            // Left / right eye.
+            val midX = scleraPts.sumOf { it[0].toDouble() }.toFloat() / scleraPts.size
+            val sides = listOf(true, false)
+            class Eye(val c: FloatArray, val d: FloatArray, val irisR: Float, val pupilR: Float)
+            val eyes = HashMap<Boolean, Eye>()
+            for (side in sides) {
+                val sp = scleraPts.filter { (it[0] < midX) == side }
+                if (sp.isEmpty()) continue
+                val c = mean(sp)
+                val radius = sp.map { len(it[0] - c[0], it[1] - c[1], it[2] - c[2]) }.average().toFloat()
+                var d = floatArrayOf(0f, -1f, 0f) // Blender's front view looks along +Y, so the face points -Y
+                var irisR = radius * 0.48f
+                val ip = irisPts.filter { (it[0] < midX) == side }
+                if (ip.isNotEmpty()) {
+                    val ci = mean(ip)
+                    val l = len(ci[0] - c[0], ci[1] - c[1], ci[2] - c[2])
+                    if (l > radius * 0.05f) d = floatArrayOf((ci[0] - c[0]) / l, (ci[1] - c[1]) / l, (ci[2] - c[2]) / l)
+                    var r = 0f
+                    for (p in ip) {
+                        val rx = p[0] - c[0]; val ry = p[1] - c[1]; val rz = p[2] - c[2]
+                        val al = rx * d[0] + ry * d[1] + rz * d[2]
+                        r = maxOf(r, len(rx - al * d[0], ry - al * d[1], rz - al * d[2]))
+                    }
+                    if (r > radius * 0.2f && r < radius * 0.8f) irisR = r
                 }
-                Triple(cs, d, r * 1.05f)
+                eyes[side] = Eye(c, d, irisR, irisR * 0.42f)
             }
             if (eyes.isEmpty()) return
 
-            for (b in batches) if (b.material in scleraMats) {
-                var k = b.first
-                while (k + 2 < b.first + b.count) {
-                    val a = idx[k]; val bb = idx[k + 1]; val c = idx[k + 2]
-                    val p = FloatArray(3) { j -> (v[a * f + j] + v[bb * f + j] + v[c * f + j]) / 3f }
-                    val e = eyes[minOf(nearest(p), eyes.size - 1)]
-                    val (cs, d, r) = e
-                    val rx = p[0] - cs[0]; val ry = p[1] - cs[1]; val rz = p[2] - cs[2]
-                    val along = rx * d[0] + ry * d[1] + rz * d[2]
-                    val px = rx - along * d[0]; val py = ry - along * d[1]; val pz = rz - along * d[2]
-                    if (along > 0f && sqrt(px * px + py * py + pz * pz) < r) {
-                        idx[k + 1] = a; idx[k + 2] = a // collapse the triangle
+            val irisIndex = irisMats.firstOrNull() ?: run {
+                materials.add(SceneMaterial("iris (added)", floatArrayOf(0.30f, 0.20f, 0.12f), null, false, info = "iris (added)"))
+                materials.size - 1
+            }
+            materials.add(SceneMaterial("pupil (added)", floatArrayOf(0.03f, 0.03f, 0.03f), null, false,
+                info = "pupil (added) → painted on the front of the sclera"))
+            val pupilIndex = materials.size - 1
+
+            val newBatches = ArrayList<DrawBatch>()
+            for (bt in batches) {
+                if (bt.material !in scleraMats) {
+                    newBatches.add(bt)
+                    continue
+                }
+                val rest = ArrayList<Int>()
+                val iris = ArrayList<Int>()
+                val pupil = ArrayList<Int>()
+                var k = bt.first
+                while (k + 2 < bt.first + bt.count) {
+                    val a0 = idx[k]; val a1 = idx[k + 1]; val a2 = idx[k + 2]
+                    val px = (v[a0 * f] + v[a1 * f] + v[a2 * f]) / 3f
+                    val py = (v[a0 * f + 1] + v[a1 * f + 1] + v[a2 * f + 1]) / 3f
+                    val pz = (v[a0 * f + 2] + v[a1 * f + 2] + v[a2 * f + 2]) / 3f
+                    val eye = eyes[px < midX] ?: eyes.values.first()
+                    val rx = px - eye.c[0]; val ry = py - eye.c[1]; val rz = pz - eye.c[2]
+                    val al = rx * eye.d[0] + ry * eye.d[1] + rz * eye.d[2]
+                    val perp = len(rx - al * eye.d[0], ry - al * eye.d[1], rz - al * eye.d[2])
+                    val target = when {
+                        al <= 0f -> rest
+                        perp < eye.pupilR -> pupil
+                        perp < eye.irisR -> iris
+                        else -> rest
                     }
+                    target.add(a0); target.add(a1); target.add(a2)
                     k += 3
                 }
+                var w = bt.first
+                for ((list, mat) in listOf(rest to bt.material, iris to irisIndex, pupil to pupilIndex)) {
+                    if (list.isEmpty()) continue
+                    val start = w
+                    for (x in list) idx[w++] = x
+                    newBatches.add(DrawBatch(start, list.size, mat))
+                }
             }
+            batches.clear()
+            batches.addAll(newBatches)
         }
 
         // ------------------------------------------------------------ materials
