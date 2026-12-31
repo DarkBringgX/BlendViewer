@@ -165,7 +165,12 @@ class MeshRenderer : GLSurfaceView.Renderer {
             val c = mat?.color ?: floatArrayOf(0.75f, 0.75f, 0.75f)
             GLES30.glUniform3f(uColor, c[0], c[1], c[2])
             val tex = textures.getOrElse(b.material) { 0 }
-            GLES30.glUniform1f(uHasTex, if (tex != 0) 1f else 0f)
+            val mode = when {
+                tex == 0 -> 0f
+                mat?.maskMode == true -> 2f
+                else -> 1f
+            }
+            GLES30.glUniform1f(uHasTex, mode)
             GLES30.glUniform1f(uAlphaClip, if (tex != 0 && mat?.alphaClip == true) 1f else 0f)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
             GLES30.glDrawElements(GLES30.GL_TRIANGLES, b.count, GLES30.GL_UNSIGNED_INT, b.first * 4)
@@ -287,7 +292,12 @@ in vec2 vUv;
 out vec4 fragColor;
 void main() {
     vec4 base = vec4(uColor, 1.0);
-    if (uHasTex > 0.5) {
+    if (uHasTex > 1.5) {
+        // Mask texture (e.g. ATOS): red = coverage, blue = occlusion; color from the tint.
+        vec4 m = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
+        if (m.r < 0.4) discard;
+        base = vec4(uColor * (0.45 + 0.55 * m.b), 1.0);
+    } else if (uHasTex > 0.5) {
         base = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
         if (uAlphaClip > 0.5 && base.a < 0.4) discard;
     }

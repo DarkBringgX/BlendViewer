@@ -15,6 +15,8 @@ class SceneMaterial(
     /** Decoded texture; the renderer uploads it and then releases it. */
     @Volatile var texture: Bitmap?,
     val alphaClip: Boolean,
+    /** The texture is a mask (e.g. hair ATOS): draw [color], use the red channel as alpha. */
+    val maskMode: Boolean = false,
     /** Human-readable summary of how the texture was chosen (shown in the Materials panel). */
     val info: String = "",
 )
@@ -80,6 +82,9 @@ object SceneLoader {
     private val GOOD = arrayOf(
         "base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.", "albd", "albm", "alba", "_alb",
     )
+
+    private val TINT_GOOD = arrayOf("color", "colour", "tint", "albedo", "base", "hair", "diffuse", "iris", "skin", "eye")
+    private val TINT_BAD = arrayOf("spec", "sss", "subsurface", "emission", "sheen", "rim", "translucen", "normal", "coat", "fresnel", "shadow")
 
     private class Candidate(val image: Long, val name: String, val target: String, val score: Int)
 
@@ -182,12 +187,14 @@ object SceneLoader {
             val mat = bf.viewAt(addr) ?: return SceneMaterial("default", DEFAULT_COLOR, null, false, "default (no material)")
             val name = (mat.sub("id")?.str("name") ?: "MAmaterial").removePrefix("MA")
 
-            var color: FloatArray? = null
+            var viewportColor: FloatArray? = null
+            var defaultColor: FloatArray? = null
+            var tint: FloatArray? = null
             val vr = mat.float("r")
             val vg = mat.float("g")
             val vb = mat.float("b")
             val viewportIsDefault = abs(vr - 0.8f) < 0.01f && abs(vg - 0.8f) < 0.01f && abs(vb - 0.8f) < 0.01f
-            if (!viewportIsDefault && vr + vg + vb > 0.02f) color = floatArrayOf(vr, vg, vb)
+            if (!viewportIsDefault && vr + vg + vb > 0.02f) viewportColor = floatArrayOf(vr, vg, vb)
 
             var alphaLinked = false
             val candidates = ArrayList<Candidate>()
@@ -205,11 +212,13 @@ object SceneLoader {
                     val base = sockets.firstOrNull { it.second.str("name") == "Base Color" }
                         ?: sockets.firstOrNull { it.second.str("name") == "Color" }
                     if (base != null) {
-                        bf.viewAt(base.second.ptr("default_value"))?.let { dv ->
-                            if (dv.has("value") && color == null) color = dv.floats("value", 3)
-                        }
                         val link = links.firstOrNull { it.ptr("tosock") == base.first }
-                        if (link != null) upstream.addAll(nodesUpstream(link.ptr("fromnode"), links))
+                        if (link != null) {
+                            upstream.addAll(nodesUpstream(link.ptr("fromnode"), links))
+                            tint = findTint(upstream, byAddr, links)
+                        } else {
+                            defaultColor = socketColor(base.second)
+                        }
                     }
                     val alpha = sockets.firstOrNull { it.second.str("name") == "Alpha" }
                     if (alpha != null) alphaLinked = links.any { it.ptr("tosock") == alpha.first }
@@ -239,9 +248,13 @@ object SceneLoader {
             }
 
             val best = candidates.maxByOrNull { it.score }?.takeIf { it.score > -5 }
+            // No real color map, only a mask (like SF6 hair "ATOS"): color comes from a tint.
+            val maskMode = best != null && best.score < 0 && tint != null
             val blend = mat.int("blend_method")
-            val alphaClip = alphaLinked || (mat.has("blend_method") && blend != 0)
+            val alphaClip = maskMode || alphaLinked || (mat.has("blend_method") && blend != 0)
             val texture = best?.let { loadImage(it.image) }
+            val linearColor = tint ?: defaultColor ?: viewportColor
+            val color = linearColor?.let { toSrgb(it) } ?: pastel(name)
 
             val info = StringBuilder()
             info.append(name).append(" → ")
@@ -253,7 +266,10 @@ object SceneLoader {
                 info.append("  [").append(c.score).append("]")
             }
             if (best != null && best.target.isNotEmpty()) info.append("\n    (chosen image feeds: ").append(best.target).append(")")
-            return SceneMaterial(name, color ?: pastel(name), texture, alphaClip, info.toString())
+            if (maskMode) info.append("\n    (used as a mask with the tint color)")
+            info.append("\n    color: ").append(color.joinToString(", ") { "%.2f".format(it) })
+            info.append(if (tint != null) " (tint from nodes)" else if (defaultColor != null) " (Base Color)" else if (viewportColor != null) " (viewport)" else " (auto)")
+            return SceneMaterial(name, color, texture, alphaClip, maskMode, info.toString())
         }
 
         fun idname(node: SView) = node.str("idname") ?: ""
@@ -269,6 +285,52 @@ object SceneLoader {
                 for (l in links) if (l.ptr("tonode") == a) queue.add(l.ptr("fromnode"))
             }
             return seen
+        }
+
+        /** The color value stored on a socket, if it's a color socket. */
+        fun socketColor(sock: SView): FloatArray? {
+            val dv = bf.viewAt(sock.ptr("default_value")) ?: return null
+            if (dv.def.name != "bNodeSocketValueRGBA") return null
+            return dv.floats("value", 3)
+        }
+
+        /**
+         * Looks for the color that tints a material: an RGB node or an unconnected color
+         * input on the nodes feeding Base Color (e.g. a "Hair Color" group input).
+         */
+        fun findTint(upstream: Set<Long>, byAddr: Map<Long, SView>, links: List<SView>): FloatArray? {
+            val linked = links.map { it.ptr("tosock") }.toHashSet()
+            var best: FloatArray? = null
+            var bestScore = -1000f
+            for (a in upstream) {
+                val node = byAddr[a] ?: continue
+                if (idname(node) == "ShaderNodeRGB") {
+                    val out = bf.listItems(node.sub("outputs")).firstOrNull() ?: continue
+                    val c = socketColor(out) ?: continue
+                    val score = 10f + saturation(c) * 4f
+                    if (score > bestScore) { bestScore = score; best = c }
+                    continue
+                }
+                for ((sa, sock) in bf.listWithAddresses(node.sub("inputs"))) {
+                    if (sa in linked) continue
+                    val c = socketColor(sock) ?: continue
+                    val n = (sock.str("name") ?: "").lowercase()
+                    var score = saturation(c) * 4f
+                    if (TINT_GOOD.any { it in n }) score += 5f
+                    if (TINT_BAD.any { it in n }) score -= 10f
+                    if (saturation(c) < 0.03f) score -= 3f
+                    if (score > bestScore) { bestScore = score; best = c }
+                }
+            }
+            return if (bestScore > -2f) best else null
+        }
+
+        fun saturation(c: FloatArray): Float = maxOf(c[0], c[1], c[2]) - minOf(c[0], c[1], c[2])
+
+        /** Blender stores colors as linear values; the screen expects sRGB. */
+        fun toSrgb(c: FloatArray) = FloatArray(3) { i ->
+            val v = c[i].coerceIn(0f, 1f)
+            if (v <= 0.0031308f) v * 12.92f else (1.055f * Math.pow(v.toDouble(), 1 / 2.4).toFloat() - 0.055f)
         }
 
         fun nameScore(label: String): Int {
