@@ -184,7 +184,7 @@ object SceneLoader {
         }
 
         fun resolveMaterial(addr: Long): SceneMaterial {
-            val mat = bf.viewAt(addr) ?: return SceneMaterial("default", DEFAULT_COLOR, null, false, "default (no material)")
+            val mat = bf.viewAt(addr) ?: return SceneMaterial("default", DEFAULT_COLOR, null, false, info = "default (no material)")
             val name = (mat.sub("id")?.str("name") ?: "MAmaterial").removePrefix("MA")
 
             var viewportColor: FloatArray? = null
