@@ -1,5 +1,6 @@
 package com.example.blendviewer
 
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.opengl.Matrix
 import kotlin.math.abs
@@ -7,9 +8,21 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/** A material as the viewer draws it: a flat color, optionally with an image texture. */
+class SceneMaterial(
+    val name: String,
+    val color: FloatArray,
+    /** Decoded texture; the renderer uploads it and then releases it. */
+    @Volatile var texture: Bitmap?,
+    val alphaClip: Boolean,
+)
+
+/** A run of triangles in the index buffer that share one material. */
+class DrawBatch(val first: Int, val count: Int, val material: Int)
+
 /** All visible meshes, already in world space, ready to upload to the GPU. */
 class SceneMesh(
-    /** 9 floats per vertex: position xyz, normal xyz, color rgb. */
+    /** 8 floats per vertex: position xyz, normal xyz, uv. */
     val vertices: FloatArray,
     val vertexCount: Int,
     val indices: IntArray,
@@ -17,22 +30,31 @@ class SceneMesh(
     val min: FloatArray,
     val max: FloatArray,
     val objectCount: Int,
+    val materials: List<SceneMaterial>,
+    val batches: List<DrawBatch>,
+    val texturedCount: Int,
     val notes: List<String>,
-)
+) {
+    companion object {
+        const val FLOATS_PER_VERTEX = 8
+    }
+}
 
 /**
- * Extracts mesh geometry from a .blend file.
+ * Extracts mesh geometry, UVs and textures from a .blend file.
  *
- * Supports Blender 2.8–3.x meshes (MVert / MLoop / MPoly layers) and
- * Blender 4.x+ meshes (generic "position" / ".corner_vert" attributes and
- * face offset arrays). Modifiers, shape keys and armature poses are not applied.
+ * Supports Blender 2.8–3.x meshes (MVert / MLoop / MPoly / MLoopUV layers) and
+ * Blender 4.x+ meshes (generic attributes and face offset arrays). Textures must
+ * be packed in the file. Modifiers, shape keys and armature poses are not applied.
  */
 object SceneLoader {
 
     private const val OB_MESH = 1
     private const val CD_MVERT = 0
+    private const val CD_MLOOPUV = 16
     private const val CD_MPOLY = 25
     private const val CD_MLOOP = 26
+    private const val CD_PROP_FLOAT2 = 49
 
     private const val BASE_HIDDEN = 1 shl 8
     private const val LAYER_COLLECTION_EXCLUDE = 1 shl 4
@@ -41,53 +63,228 @@ object SceneLoader {
     private const val OB_HIDE_VIEWPORT = 1 shl 0
 
     private const val MAX_TRIANGLES = 6_000_000
+    private const val MAX_TEXTURE_SIZE = 2048
 
     private val DEFAULT_COLOR = floatArrayOf(0.75f, 0.75f, 0.75f)
 
-    fun load(bf: BlendFile): SceneMesh {
+    fun load(bf: BlendFile): SceneMesh = Loader(bf).run()
+
+    private class Loader(val bf: BlendFile) {
         val notes = ArrayList<String>()
-        val allObjects = bf.blocksWithCode("OB").map { bf.address(it) }
+        val materials = ArrayList<SceneMaterial>()
+        val materialIndex = HashMap<Long, Int>()
+        val imageCache = HashMap<Long, Bitmap?>()
+        val missingImages = LinkedHashSet<String>()
+        val unsupportedImages = LinkedHashSet<String>()
+        var ddsImages = 0
+        val batches = ArrayList<DrawBatch>()
 
-        fun meshObjects(addresses: Collection<Long>): List<SView> = addresses.mapNotNull { a ->
-            bf.viewAt(a)?.takeIf { it.int("type") == OB_MESH && !isHidden(it) }
-        }
+        fun run(): SceneMesh {
+            val allObjects = bf.blocksWithCode("OB").map { bf.address(it) }
 
-        val visible = visibleObjects(bf)
-        var obs = if (visible != null) meshObjects(allObjects.filter { it in visible }) else emptyList()
-        if (obs.isEmpty()) {
-            obs = meshObjects(allObjects)
-            if (visible != null && obs.isNotEmpty()) notes.add("Couldn't work out which objects are visible, so all meshes are shown.")
-        }
+            fun meshObjects(addresses: Collection<Long>): List<SView> = addresses.mapNotNull { a ->
+                bf.viewAt(a)?.takeIf { it.int("type") == OB_MESH && !isHidden(it) }
+            }
 
-        val out = Builder()
-        var shown = 0
-        var failed = 0
-        for (ob in obs) {
-            try {
-                val me = bf.viewAt(ob.ptr("data")) ?: continue
-                val mesh = readMesh(bf, me)
-                if (mesh == null) {
-                    failed++
-                    continue
+            val visible = visibleObjects(bf)
+            var obs = if (visible != null) meshObjects(allObjects.filter { it in visible }) else emptyList()
+            if (obs.isEmpty()) {
+                obs = meshObjects(allObjects)
+                if (visible != null && obs.isNotEmpty()) {
+                    notes.add("Couldn't work out which objects are visible, so all meshes are shown.")
                 }
-                val colors = materialColors(bf, ob, me)
-                val m = worldMatrix(bf, ob, 0)
-                val complete = appendObject(mesh, m, colors, out)
-                shown++
-                if (!complete) {
-                    notes.add("The model is very large, so only part of it is shown.")
+            }
+
+            val out = Builder()
+            var shown = 0
+            var failed = 0
+            for (ob in obs) {
+                try {
+                    val me = bf.viewAt(ob.ptr("data")) ?: continue
+                    val mesh = readMesh(bf, me)
+                    if (mesh == null) {
+                        failed++
+                        continue
+                    }
+                    val slots = materialSlots(ob, me).map { material(it) }
+                        .ifEmpty { listOf(material(0L)) }
+                    val m = worldMatrix(bf, ob, 0)
+                    val complete = appendObject(mesh, m, slots, out, batches)
+                    shown++
+                    if (!complete) {
+                        notes.add("The model is very large, so only part of it is shown.")
+                        break
+                    }
+                } catch (e: OutOfMemoryError) {
+                    notes.add("Ran out of memory, so only part of the model is shown.")
                     break
+                } catch (e: Exception) {
+                    failed++
                 }
-            } catch (e: OutOfMemoryError) {
-                notes.add("Ran out of memory, so only part of the model is shown.")
-                break
-            } catch (e: Exception) {
-                failed++
+            }
+            if (failed > 0) notes.add("$failed mesh object(s) couldn't be read.")
+            if (missingImages.isNotEmpty()) {
+                notes.add("${missingImages.size} texture(s) aren't packed inside the .blend file, so they can't be shown. " +
+                    "In Blender, use File › External Data › Pack Resources, then save.")
+            }
+            if (ddsImages > 0) notes.add("$ddsImages texture(s) are DDS files, which this app can't read yet.")
+            val otherUnsupported = unsupportedImages.size - ddsImages
+            if (otherUnsupported > 0) notes.add("$otherUnsupported texture(s) use an image format this app can't read.")
+
+            val textured = materials.count { it.texture != null }
+            return SceneMesh(
+                out.v, out.vc, out.idx, out.ic, out.min, out.max, shown,
+                materials, batches, textured, notes,
+            )
+        }
+
+        // ------------------------------------------------------------ materials
+
+        fun material(addr: Long): Int = materialIndex.getOrPut(addr) {
+            materials.add(resolveMaterial(addr))
+            materials.size - 1
+        }
+
+        fun materialSlots(ob: SView, me: SView): List<Long> {
+            val totcol = me.int("totcol")
+            if (totcol <= 0) return emptyList()
+            val meshMats = bf.pointerArray(me.ptr("mat"), totcol)
+            val obMats = bf.pointerArray(ob.ptr("mat"), ob.int("totcol"))
+            val matBits = bf.byteArray(ob.ptr("matbits"), ob.int("totcol"))
+            return List(totcol) { k ->
+                val useObject = matBits != null && k < matBits.size && matBits[k] != 0.toByte() && k < obMats.size
+                if (useObject) obMats[k] else meshMats.getOrElse(k) { 0L }
             }
         }
-        if (failed > 0) notes.add("$failed mesh object(s) couldn't be read.")
 
-        return SceneMesh(out.v, out.vc, out.idx, out.ic, out.min, out.max, shown, notes)
+        fun resolveMaterial(addr: Long): SceneMaterial {
+            val mat = bf.viewAt(addr) ?: return SceneMaterial("default", DEFAULT_COLOR, null, false)
+            val name = (mat.sub("id")?.str("name") ?: "MAmaterial").removePrefix("MA")
+
+            var color: FloatArray? = null
+            val vr = mat.float("r")
+            val vg = mat.float("g")
+            val vb = mat.float("b")
+            val viewportIsDefault = abs(vr - 0.8f) < 0.01f && abs(vg - 0.8f) < 0.01f && abs(vb - 0.8f) < 0.01f
+            if (!viewportIsDefault && vr + vg + vb > 0.02f) color = floatArrayOf(vr, vg, vb)
+
+            var imageAddr = 0L
+            var alphaLinked = false
+            val tree = if (mat.int("use_nodes") != 0) bf.viewAt(mat.ptr("nodetree")) else null
+            if (tree != null) {
+                val nodes = bf.listWithAddresses(tree.sub("nodes"))
+                val links = bf.listItems(tree.sub("links"))
+                val byAddr = nodes.toMap()
+                val shader = nodes.firstOrNull { idname(it.second).startsWith("ShaderNodeBsdfPrincipled") }?.second
+                    ?: nodes.firstOrNull { idname(it.second) == "ShaderNodeBsdfDiffuse" }?.second
+                    ?: nodes.firstOrNull { idname(it.second) == "ShaderNodeEmission" }?.second
+                if (shader != null) {
+                    val sockets = bf.listWithAddresses(shader.sub("inputs"))
+                    val base = sockets.firstOrNull { it.second.str("name") == "Base Color" }
+                        ?: sockets.firstOrNull { it.second.str("name") == "Color" }
+                    if (base != null) {
+                        bf.viewAt(base.second.ptr("default_value"))?.let { dv ->
+                            if (dv.has("value") && color == null) color = dv.floats("value", 3)
+                        }
+                        val link = links.firstOrNull { it.ptr("tosock") == base.first }
+                        if (link != null) imageAddr = findImageUpstream(link.ptr("fromnode"), byAddr, links)
+                    }
+                    val alpha = sockets.firstOrNull { it.second.str("name") == "Alpha" }
+                    if (alpha != null) alphaLinked = links.any { it.ptr("tosock") == alpha.first }
+                }
+                if (imageAddr == 0L) imageAddr = bestImageNode(nodes)
+            }
+
+            val blend = mat.int("blend_method")
+            val alphaClip = alphaLinked || (mat.has("blend_method") && blend != 0)
+            val texture = if (imageAddr != 0L) loadImage(imageAddr) else null
+            return SceneMaterial(name, color ?: pastel(name), texture, alphaClip)
+        }
+
+        fun idname(node: SView) = node.str("idname") ?: ""
+
+        /** Follows links backwards from [start] until an Image Texture node is found. */
+        fun findImageUpstream(start: Long, byAddr: Map<Long, SView>, links: List<SView>): Long {
+            val queue = ArrayDeque<Long>()
+            val seen = HashSet<Long>()
+            queue.add(start)
+            var steps = 0
+            while (queue.isNotEmpty() && steps++ < 128) {
+                val a = queue.removeFirst()
+                if (!seen.add(a)) continue
+                val node = byAddr[a] ?: continue
+                if (idname(node) == "ShaderNodeTexImage" && node.ptr("id") != 0L) return node.ptr("id")
+                for (l in links) if (l.ptr("tonode") == a) queue.add(l.ptr("fromnode"))
+            }
+            return 0L
+        }
+
+        /** Picks the image node that most looks like a color (albedo) map. */
+        fun bestImageNode(nodes: List<Pair<Long, SView>>): Long {
+            var best = 0L
+            var bestScore = Int.MIN_VALUE
+            for ((_, node) in nodes) {
+                if (idname(node) != "ShaderNodeTexImage") continue
+                val id = node.ptr("id")
+                if (id == 0L) continue
+                val imageName = bf.viewAt(id)?.sub("id")?.str("name")?.lowercase() ?: ""
+                val label = (imageName + " " + (node.str("name") ?: "").lowercase())
+                var score = 0
+                for (bad in arrayOf("normal", "nrm", "_n.", "_nm", "rough", "metal", "spec", "_ao", "occlusion",
+                    "height", "disp", "bump", "mask", "opacity", "emis", "orm", "_r.", "_m.", "gloss")) {
+                    if (bad in label) score -= 10
+                }
+                for (good in arrayOf("base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.")) {
+                    if (good in label) score += 5
+                }
+                if (score > bestScore) {
+                    bestScore = score
+                    best = id
+                }
+            }
+            return if (bestScore > -10) best else 0L
+        }
+
+        fun loadImage(addr: Long): Bitmap? {
+            if (imageCache.containsKey(addr)) return imageCache[addr]
+            val result = try {
+                decodeImage(addr)
+            } catch (e: OutOfMemoryError) {
+                null
+            } catch (e: Exception) {
+                null
+            }
+            imageCache[addr] = result
+            return result
+        }
+
+        fun decodeImage(addr: Long): Bitmap? {
+            val im = bf.viewAt(addr) ?: return null
+            val name = (im.sub("id")?.str("name") ?: "IMimage").removePrefix("IM")
+            var pfAddr = bf.listItems(im.sub("packedfiles")).firstOrNull()?.ptr("packedfile") ?: 0L
+            if (pfAddr == 0L) pfAddr = im.ptr("packedfile")
+            val pf = bf.viewAt(pfAddr)
+            if (pf == null) {
+                missingImages.add(name)
+                return null
+            }
+            val bytes = bf.byteArray(pf.ptr("data"), pf.int("size"))
+            if (bytes == null) {
+                missingImages.add(name)
+                return null
+            }
+            val bmp = TextureDecoder.decode(bytes, MAX_TEXTURE_SIZE)
+            if (bmp == null) {
+                if (unsupportedImages.add(name) && TextureDecoder.isDds(bytes)) ddsImages++
+            }
+            return bmp
+        }
+
+        fun pastel(name: String): FloatArray {
+            val hue = ((name.hashCode().toLong() and 0xFFFFFFFFL) % 360).toFloat()
+            val c = Color.HSVToColor(floatArrayOf(hue, 0.30f, 0.88f))
+            return floatArrayOf(Color.red(c) / 255f, Color.green(c) / 255f, Color.blue(c) / 255f)
+        }
     }
 
     // ---------------------------------------------------------------- visibility
@@ -143,9 +340,11 @@ object SceneLoader {
         val faceSize: IntArray,
         val corners: IntArray,
         val faceMat: IntArray?,
+        /** Two floats per face corner, or null if the mesh has no UV map. */
+        val uv: FloatArray?,
     )
 
-    private class Layer(val type: Int, val name: String, val data: Long)
+    private class Layer(val type: Int, val name: String, val data: Long, val activeRnd: Int)
 
     private fun layers(bf: BlendFile, cd: SView?): List<Layer> {
         if (cd == null) return emptyList()
@@ -158,7 +357,7 @@ object SceneLoader {
         for (k in 0 until n) {
             if ((k + 1) * def.size > buf.limit()) break
             val v = SView(bf, def, buf, k * def.size)
-            out.add(Layer(v.int("type"), v.str("name") ?: "", v.ptr("data")))
+            out.add(Layer(v.int("type"), v.str("name") ?: "", v.ptr("data"), v.int("active_rnd")))
         }
         return out
     }
@@ -198,37 +397,17 @@ object SceneLoader {
         }
         pl.firstOrNull { it.name == "material_index" }?.let { bf.intArray(it.data, np) }?.let { faceMat = it }
 
-        return RawMesh(positions, faceStart, faceSize, corners, faceMat)
-    }
-
-    // ---------------------------------------------------------------- materials
-
-    private fun materialColors(bf: BlendFile, ob: SView, me: SView): List<FloatArray> {
-        val totcol = me.int("totcol")
-        if (totcol <= 0) return emptyList()
-        val meshMats = bf.pointerArray(me.ptr("mat"), totcol)
-        val obMats = bf.pointerArray(ob.ptr("mat"), ob.int("totcol"))
-        val matBits = bf.byteArray(ob.ptr("matbits"), ob.int("totcol"))
-        return List(totcol) { k ->
-            val useObject = matBits != null && k < matBits.size && matBits[k] != 0.toByte() && k < obMats.size
-            val addr = if (useObject) obMats[k] else meshMats.getOrElse(k) { 0L }
-            materialColor(bf.viewAt(addr))
+        // Active (render) UV map: legacy MLoopUV layers, or generic 2D float attributes.
+        fun pick(list: List<Layer>) = list.getOrElse(list[0].activeRnd) { list[0] }
+        val legacyUv = ll.filter { it.type == CD_MLOOPUV }
+        val genericUv = ll.filter { it.type == CD_PROP_FLOAT2 && !it.name.startsWith(".") }
+        val uv = when {
+            legacyUv.isNotEmpty() -> bf.structFieldFloats(pick(legacyUv).data, nl, "uv", 2)
+            genericUv.isNotEmpty() -> bf.floatArray(pick(genericUv).data, nl * 2)
+            else -> null
         }
-    }
 
-    private fun materialColor(mat: SView?): FloatArray {
-        if (mat == null) return DEFAULT_COLOR
-        val r = mat.float("r")
-        val g = mat.float("g")
-        val b = mat.float("b")
-        val isDefault = abs(r - 0.8f) < 0.01f && abs(g - 0.8f) < 0.01f && abs(b - 0.8f) < 0.01f
-        if (!isDefault && (r + g + b) > 0.02f) return floatArrayOf(r, g, b)
-        // Viewport color left at Blender's default: give each material its own soft color
-        // so different parts of the model are easy to tell apart.
-        val name = mat.sub("id")?.str("name") ?: return DEFAULT_COLOR
-        val hue = ((name.hashCode().toLong() and 0xFFFFFFFFL) % 360).toFloat()
-        val c = Color.HSVToColor(floatArrayOf(hue, 0.30f, 0.88f))
-        return floatArrayOf(Color.red(c) / 255f, Color.green(c) / 255f, Color.blue(c) / 255f)
+        return RawMesh(positions, faceStart, faceSize, corners, faceMat, uv)
     }
 
     // ---------------------------------------------------------------- transforms
@@ -320,27 +499,23 @@ object SceneLoader {
     // ---------------------------------------------------------------- building
 
     private class Builder {
-        var v = FloatArray(9 * 65536)
+        var v = FloatArray(SceneMesh.FLOATS_PER_VERTEX * 65536)
         var vc = 0
         var idx = IntArray(3 * 65536)
         var ic = 0
         val min = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
         val max = floatArrayOf(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
 
-        fun addVertex(x: Float, y: Float, z: Float, c: FloatArray): Int {
-            if ((vc + 1) * 9 > v.size) v = v.copyOf(v.size * 2)
-            val p = vc * 9
+        fun addVertex(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float, u: Float, w: Float): Int {
+            val f = SceneMesh.FLOATS_PER_VERTEX
+            if ((vc + 1) * f > v.size) v = v.copyOf(v.size * 2)
+            val p = vc * f
             v[p] = x; v[p + 1] = y; v[p + 2] = z
-            v[p + 3] = 0f; v[p + 4] = 0f; v[p + 5] = 0f
-            v[p + 6] = c[0]; v[p + 7] = c[1]; v[p + 8] = c[2]
+            v[p + 3] = nx; v[p + 4] = ny; v[p + 5] = nz
+            v[p + 6] = u; v[p + 7] = w
             if (x < min[0]) min[0] = x; if (y < min[1]) min[1] = y; if (z < min[2]) min[2] = z
             if (x > max[0]) max[0] = x; if (y > max[1]) max[1] = y; if (z > max[2]) max[2] = z
             return vc++
-        }
-
-        fun addNormal(i: Int, nx: Float, ny: Float, nz: Float) {
-            val p = i * 9 + 3
-            v[p] += nx; v[p + 1] += ny; v[p + 2] += nz
         }
 
         fun addTriangle(a: Int, b: Int, c: Int) {
@@ -348,24 +523,22 @@ object SceneLoader {
             idx[ic] = a; idx[ic + 1] = b; idx[ic + 2] = c
             ic += 3
         }
-
-        fun normalize(from: Int) {
-            for (i in from until vc) {
-                val p = i * 9 + 3
-                val l = sqrt(v[p] * v[p] + v[p + 1] * v[p + 1] + v[p + 2] * v[p + 2])
-                if (l > 1e-20f) {
-                    v[p] /= l; v[p + 1] /= l; v[p + 2] /= l
-                } else {
-                    v[p] = 0f; v[p + 1] = 0f; v[p + 2] = 1f
-                }
-            }
-        }
     }
 
     /** Returns false if the triangle limit was reached. */
-    private fun appendObject(mesh: RawMesh, m: FloatArray, colors: List<FloatArray>, out: Builder): Boolean {
+    private fun appendObject(
+        mesh: RawMesh,
+        m: FloatArray,
+        slots: List<Int>,
+        out: Builder,
+        batches: MutableList<DrawBatch>,
+    ): Boolean {
         val pos = mesh.positions
         val nv = pos.size / 3
+        val corners = mesh.corners
+        val uv = mesh.uv
+
+        // World-space positions.
         val wp = FloatArray(nv * 3)
         for (i in 0 until nv) {
             val x = pos[i * 3]; val y = pos[i * 3 + 1]; val z = pos[i * 3 + 2]
@@ -374,67 +547,86 @@ object SceneLoader {
             wp[i * 3 + 2] = m[2] * x + m[6] * y + m[10] * z + m[14]
         }
 
+        fun faceValid(f: Int): Boolean {
+            val s = mesh.faceStart[f]
+            val n = mesh.faceSize[f]
+            if (n < 3 || s < 0 || s + n > corners.size) return false
+            for (k in 0 until n) {
+                val vi = corners[s + k]
+                if (vi < 0 || vi >= nv) return false
+            }
+            return true
+        }
+
+        // Smooth vertex normals from area-weighted face normals.
+        val vn = FloatArray(nv * 3)
+        for (f in mesh.faceStart.indices) {
+            if (!faceValid(f)) continue
+            val s = mesh.faceStart[f]
+            val v0 = corners[s]
+            for (k in 1 until mesh.faceSize[f] - 1) {
+                val v1 = corners[s + k]
+                val v2 = corners[s + k + 1]
+                val ax = wp[v1 * 3] - wp[v0 * 3]
+                val ay = wp[v1 * 3 + 1] - wp[v0 * 3 + 1]
+                val az = wp[v1 * 3 + 2] - wp[v0 * 3 + 2]
+                val bx = wp[v2 * 3] - wp[v0 * 3]
+                val by = wp[v2 * 3 + 1] - wp[v0 * 3 + 1]
+                val bz = wp[v2 * 3 + 2] - wp[v0 * 3 + 2]
+                val nx = ay * bz - az * by
+                val ny = az * bx - ax * bz
+                val nz = ax * by - ay * bx
+                for (vi in intArrayOf(v0, v1, v2)) {
+                    vn[vi * 3] += nx; vn[vi * 3 + 1] += ny; vn[vi * 3 + 2] += nz
+                }
+            }
+        }
+        for (i in 0 until nv) {
+            val l = sqrt(vn[i * 3] * vn[i * 3] + vn[i * 3 + 1] * vn[i * 3 + 1] + vn[i * 3 + 2] * vn[i * 3 + 2])
+            if (l > 1e-20f) {
+                vn[i * 3] /= l; vn[i * 3 + 1] /= l; vn[i * 3 + 2] /= l
+            } else {
+                vn[i * 3 + 2] = 1f
+            }
+        }
+
         val faceMat = mesh.faceMat
-        fun matOf(f: Int): Int {
+        fun slotOf(f: Int): Int {
             if (faceMat == null || f >= faceMat.size) return 0
             val mi = faceMat[f]
-            return if (mi < 0 || mi >= colors.size) 0 else mi
+            return if (mi < 0 || mi >= slots.size) 0 else mi
         }
-        val usedMats = (0 until mesh.faceStart.size).map { matOf(it) }.distinct().sorted()
+        val usedSlots = mesh.faceStart.indices.map { slotOf(it) }.distinct().sorted()
 
-        val first = out.vc
-        val remap = IntArray(nv)
-        val corners = mesh.corners
-        var complete = true
-
-        for (mat in usedMats) {
-            remap.fill(-1)
-            val color = colors.getOrNull(mat) ?: DEFAULT_COLOR
-            fun map(vi: Int): Int {
-                var o = remap[vi]
-                if (o < 0) {
-                    o = out.addVertex(wp[vi * 3], wp[vi * 3 + 1], wp[vi * 3 + 2], color)
-                    remap[vi] = o
-                }
-                return o
-            }
+        for (slot in usedSlots) {
+            val start = out.ic
+            var complete = true
             for (f in mesh.faceStart.indices) {
-                if (matOf(f) != mat) continue
+                if (slotOf(f) != slot || !faceValid(f)) continue
                 val s = mesh.faceStart[f]
                 val n = mesh.faceSize[f]
-                if (n < 3 || s < 0 || s + n > corners.size) continue
-                val v0 = corners[s]
-                if (v0 < 0 || v0 >= nv) continue
-                for (k in 1 until n - 1) {
-                    val v1 = corners[s + k]
-                    val v2 = corners[s + k + 1]
-                    if (v1 < 0 || v1 >= nv || v2 < 0 || v2 >= nv) continue
-                    val ax = wp[v1 * 3] - wp[v0 * 3]
-                    val ay = wp[v1 * 3 + 1] - wp[v0 * 3 + 1]
-                    val az = wp[v1 * 3 + 2] - wp[v0 * 3 + 2]
-                    val bx = wp[v2 * 3] - wp[v0 * 3]
-                    val by = wp[v2 * 3 + 1] - wp[v0 * 3 + 1]
-                    val bz = wp[v2 * 3 + 2] - wp[v0 * 3 + 2]
-                    val nx = ay * bz - az * by
-                    val ny = az * bx - ax * bz
-                    val nz = ax * by - ay * bx
-                    val a = map(v0)
-                    val b = map(v1)
-                    val c = map(v2)
-                    out.addNormal(a, nx, ny, nz)
-                    out.addNormal(b, nx, ny, nz)
-                    out.addNormal(c, nx, ny, nz)
-                    out.addTriangle(a, b, c)
-                    if (out.ic / 3 >= MAX_TRIANGLES) {
-                        complete = false
-                        break
-                    }
+                // One output vertex per face corner, so UV seams stay sharp.
+                val base = out.vc
+                for (k in 0 until n) {
+                    val c = s + k
+                    val vi = corners[c]
+                    val u = if (uv != null && c * 2 + 1 < uv.size) uv[c * 2] else 0f
+                    val w = if (uv != null && c * 2 + 1 < uv.size) uv[c * 2 + 1] else 0f
+                    out.addVertex(
+                        wp[vi * 3], wp[vi * 3 + 1], wp[vi * 3 + 2],
+                        vn[vi * 3], vn[vi * 3 + 1], vn[vi * 3 + 2],
+                        u, w,
+                    )
                 }
-                if (!complete) break
+                for (k in 1 until n - 1) out.addTriangle(base, base + k, base + k + 1)
+                if (out.ic / 3 >= MAX_TRIANGLES) {
+                    complete = false
+                    break
+                }
             }
-            if (!complete) break
+            if (out.ic > start) batches.add(DrawBatch(start, out.ic - start, slots[slot]))
+            if (!complete) return false
         }
-        out.normalize(first)
-        return complete
+        return true
     }
 }

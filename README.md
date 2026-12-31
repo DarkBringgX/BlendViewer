@@ -28,7 +28,8 @@ and with both the classic header and the Blender 5.0+ header.
 
 ## Limits / next steps
 
-- The 3D view shows base meshes with material viewport colors. Modifiers
-  (mirror, subdivision...), shape keys, armature poses and textures aren't applied.
+- The 3D view shows base meshes with their packed textures (PNG, JPG, WebP, TGA).
+  Textures must be packed into the .blend (File > External Data > Pack Resources). Modifiers
+  (mirror, subdivision...), shape keys and armature poses aren't applied. DDS isn't supported.
 - The preview only appears if the file was saved with a preview image
   (Blender's default).

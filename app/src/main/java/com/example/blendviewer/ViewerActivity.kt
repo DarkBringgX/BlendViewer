@@ -82,7 +82,8 @@ class ViewerActivity : Activity() {
         val tris = scene.indexCount / 3
         val sb = StringBuilder()
         sb.append(scene.objectCount).append(if (scene.objectCount == 1) " object · " else " objects · ")
-            .append(String.format("%,d", tris)).append(" triangles\n")
+            .append(String.format("%,d", tris)).append(" triangles · ")
+            .append(scene.texturedCount).append(if (scene.texturedCount == 1) " texture\n" else " textures\n")
         sb.append("Drag to rotate · pinch to zoom · two fingers to pan · double-tap to reset")
         for (n in scene.notes) sb.append('\n').append(n)
         status.text = sb

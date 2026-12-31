@@ -98,13 +98,16 @@ class BlendFile private constructor(
     fun viewAt(address: Long): SView? = view(blockAt(address))
 
     /** Walks a Blender ListBase (first/last) of blocks linked by next pointers. */
-    fun listItems(list: SView?): List<SView> {
-        val out = ArrayList<SView>()
+    fun listItems(list: SView?): List<SView> = listWithAddresses(list).map { it.second }
+
+    /** Like [listItems], but also returns each item's old memory address. */
+    fun listWithAddresses(list: SView?): List<Pair<Long, SView>> {
+        val out = ArrayList<Pair<Long, SView>>()
         var addr = list?.ptr("first") ?: 0L
         val seen = HashSet<Long>()
         while (addr != 0L && seen.add(addr)) {
             val v = viewAt(addr) ?: break
-            out.add(v)
+            out.add(addr to v)
             addr = v.ptr("next")
         }
         return out

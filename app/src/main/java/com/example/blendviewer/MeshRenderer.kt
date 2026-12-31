@@ -33,6 +33,12 @@ class MeshRenderer : GLSurfaceView.Renderer {
     private var program = 0
     private var uMvp = 0
     private var uView = 0
+    private var uColor = 0
+    private var uHasTex = 0
+    private var uAlphaClip = 0
+    private var uTex = 0
+    private var textures = IntArray(0)
+    private var drawScene: SceneMesh? = null
     private var vbo = 0
     private var ibo = 0
     private var indexCount = 0
@@ -88,6 +94,11 @@ class MeshRenderer : GLSurfaceView.Renderer {
         program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         uMvp = GLES30.glGetUniformLocation(program, "uMvp")
         uView = GLES30.glGetUniformLocation(program, "uView")
+        uColor = GLES30.glGetUniformLocation(program, "uColor")
+        uHasTex = GLES30.glGetUniformLocation(program, "uHasTex")
+        uAlphaClip = GLES30.glGetUniformLocation(program, "uAlphaClip")
+        uTex = GLES30.glGetUniformLocation(program, "uTex")
+        textures = IntArray(0)
         vbo = 0
         ibo = 0
         indexCount = 0
@@ -136,30 +147,47 @@ class MeshRenderer : GLSurfaceView.Renderer {
         GLES30.glUseProgram(program)
         GLES30.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
         GLES30.glUniformMatrix4fv(uView, 1, false, view, 0)
+        GLES30.glUniform1i(uTex, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
-        val stride = 9 * 4
+        val stride = SceneMesh.FLOATS_PER_VERTEX * 4
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, stride, 12)
         GLES30.glEnableVertexAttribArray(2)
-        GLES30.glVertexAttribPointer(2, 3, GLES30.GL_FLOAT, false, stride, 24)
+        GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, stride, 24)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo)
-        GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, 0)
+
+        val s = drawScene ?: return
+        for (b in s.batches) {
+            val mat = s.materials.getOrNull(b.material)
+            val c = mat?.color ?: floatArrayOf(0.75f, 0.75f, 0.75f)
+            GLES30.glUniform3f(uColor, c[0], c[1], c[2])
+            val tex = textures.getOrElse(b.material) { 0 }
+            GLES30.glUniform1f(uHasTex, if (tex != 0) 1f else 0f)
+            GLES30.glUniform1f(uAlphaClip, if (tex != 0 && mat?.alphaClip == true) 1f else 0f)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+            GLES30.glDrawElements(GLES30.GL_TRIANGLES, b.count, GLES30.GL_UNSIGNED_INT, b.first * 4)
+        }
     }
 
     private fun upload(s: SceneMesh) {
         if (vbo != 0) GLES30.glDeleteBuffers(2, intArrayOf(vbo, ibo), 0)
+        if (textures.isNotEmpty()) GLES30.glDeleteTextures(textures.size, textures, 0)
+        textures = IntArray(0)
         indexCount = 0
+        drawScene = s
         if (s.vertexCount == 0 || s.indexCount == 0) return
         val ids = IntArray(2)
         GLES30.glGenBuffers(2, ids, 0)
         vbo = ids[0]
         ibo = ids[1]
 
-        val vBytes = s.vertexCount * 9 * 4
+        val fpv = SceneMesh.FLOATS_PER_VERTEX
+        val vBytes = s.vertexCount * fpv * 4
         val vb = ByteBuffer.allocateDirect(vBytes).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        vb.put(s.vertices, 0, s.vertexCount * 9).position(0)
+        vb.put(s.vertices, 0, s.vertexCount * fpv).position(0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
         GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vBytes, vb, GLES30.GL_STATIC_DRAW)
 
@@ -170,6 +198,38 @@ class MeshRenderer : GLSurfaceView.Renderer {
         GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, iBytes, ib, GLES30.GL_STATIC_DRAW)
 
         indexCount = s.indexCount
+
+        // Textures: upload once, then free the decoded bitmaps.
+        textures = IntArray(s.materials.size)
+        for ((i, mat) in s.materials.withIndex()) {
+            val bmp = mat.texture ?: continue
+            if (bmp.isRecycled) continue
+            val id = IntArray(1)
+            GLES30.glGenTextures(1, id, 0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id[0])
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+            try {
+                // Upload the raw (not premultiplied) RGBA bytes.
+                val px = ByteBuffer.allocateDirect(bmp.byteCount).order(ByteOrder.nativeOrder())
+                bmp.copyPixelsToBuffer(px)
+                px.position(0)
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+                GLES30.glTexImage2D(
+                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, bmp.width, bmp.height, 0,
+                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, px,
+                )
+                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+                textures[i] = id[0]
+            } catch (e: Exception) {
+                GLES30.glDeleteTextures(1, id, 0)
+            }
+            mat.texture = null
+            bmp.recycle()
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -187,7 +247,7 @@ class MeshRenderer : GLSurfaceView.Renderer {
         GLES30.glAttachShader(p, compile(GLES30.GL_FRAGMENT_SHADER, fs))
         GLES30.glBindAttribLocation(p, 0, "aPos")
         GLES30.glBindAttribLocation(p, 1, "aNormal")
-        GLES30.glBindAttribLocation(p, 2, "aColor")
+        GLES30.glBindAttribLocation(p, 2, "aUv")
         GLES30.glLinkProgram(p)
         val ok = IntArray(1)
         GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
@@ -205,28 +265,38 @@ uniform mat4 uMvp;
 uniform mat4 uView;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
-layout(location = 2) in vec3 aColor;
+layout(location = 2) in vec2 aUv;
 out vec3 vNormal;
-out vec3 vColor;
+out vec2 vUv;
 void main() {
     gl_Position = uMvp * vec4(aPos, 1.0);
     vNormal = mat3(uView) * aNormal;
-    vColor = aColor;
+    vUv = aUv;
 }
 """
 
+        // Blender's UV origin is bottom-left; Android bitmaps start at the top row.
         private const val FRAGMENT_SHADER = """#version 300 es
 precision mediump float;
+uniform vec3 uColor;
+uniform float uHasTex;
+uniform float uAlphaClip;
+uniform sampler2D uTex;
 in vec3 vNormal;
-in vec3 vColor;
+in vec2 vUv;
 out vec4 fragColor;
 void main() {
+    vec4 base = vec4(uColor, 1.0);
+    if (uHasTex > 0.5) {
+        base = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
+        if (uAlphaClip > 0.5 && base.a < 0.4) discard;
+    }
     vec3 n = normalize(vNormal);
     vec3 key = normalize(vec3(0.35, 0.55, 1.0));
     float diffuse = abs(dot(n, key));
     float rim = abs(n.z);
-    float light = 0.22 + 0.63 * diffuse + 0.15 * rim;
-    fragColor = vec4(vColor * light, 1.0);
+    float light = 0.32 + 0.58 * diffuse + 0.12 * rim;
+    fragColor = vec4(base.rgb * light, 1.0);
 }
 """
     }
