@@ -83,6 +83,8 @@ object SceneLoader {
         "base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.", "albd", "albm", "alba", "_alb",
     )
 
+    private val HAIR_WORDS = arrayOf("hair", "lash", "brow", "beard", "fur")
+
     private val TINT_GOOD = arrayOf("color", "colour", "tint", "albedo", "base", "hair", "diffuse", "iris", "skin", "eye")
     private val TINT_BAD = arrayOf("spec", "sss", "subsurface", "emission", "sheen", "rim", "translucen", "normal", "coat", "fresnel", "shadow")
 
@@ -248,6 +250,14 @@ object SceneLoader {
             }
 
             val best = candidates.maxByOrNull { it.score }?.takeIf { it.score > -5 }
+            var guessedHair = false
+            val lname = name.lowercase()
+            if (best != null && best.score < 0 && tint == null &&
+                (HAIR_WORDS.any { it in lname } || HAIR_WORDS.any { it in best.name.lowercase() })
+            ) {
+                tint = floatArrayOf(0.030f, 0.018f, 0.012f) // dark brown (linear)
+                guessedHair = true
+            }
             // No real color map, only a mask (like SF6 hair "ATOS"): color comes from a tint.
             val maskMode = best != null && best.score < 0 && tint != null
             val blend = mat.int("blend_method")
@@ -268,7 +278,7 @@ object SceneLoader {
             if (best != null && best.target.isNotEmpty()) info.append("\n    (chosen image feeds: ").append(best.target).append(")")
             if (maskMode) info.append("\n    (used as a mask with the tint color)")
             info.append("\n    color: ").append(color.joinToString(", ") { "%.2f".format(it) })
-            info.append(if (tint != null) " (tint from nodes)" else if (defaultColor != null) " (Base Color)" else if (viewportColor != null) " (viewport)" else " (auto)")
+            info.append(if (guessedHair) " (no tint found: default hair color)" else if (tint != null) " (tint from nodes)" else if (defaultColor != null) " (Base Color)" else if (viewportColor != null) " (viewport)" else " (auto)")
             return SceneMaterial(name, color, texture, alphaClip, maskMode, info.toString())
         }
 
@@ -299,30 +309,63 @@ object SceneLoader {
          * input on the nodes feeding Base Color (e.g. a "Hair Color" group input).
          */
         fun findTint(upstream: Set<Long>, byAddr: Map<Long, SView>, links: List<SView>): FloatArray? {
+            val found = ArrayList<Pair<Float, FloatArray>>()
+            collectTints(upstream, byAddr, links, 0f, 0, found)
+            val best = found.maxByOrNull { it.first } ?: return null
+            return if (best.first > -2f) best.second else null
+        }
+
+        /**
+         * Scores color candidates on [nodes]: RGB nodes and unconnected color inputs.
+         * Opens node groups (up to 3 levels) because game-model shaders often keep
+         * their tint colors inside a group.
+         */
+        fun collectTints(
+            nodes: Set<Long>,
+            byAddr: Map<Long, SView>,
+            links: List<SView>,
+            bonus: Float,
+            depth: Int,
+            out: MutableList<Pair<Float, FloatArray>>,
+        ) {
             val linked = links.map { it.ptr("tosock") }.toHashSet()
-            var best: FloatArray? = null
-            var bestScore = -1000f
-            for (a in upstream) {
+            for (a in nodes) {
                 val node = byAddr[a] ?: continue
-                if (idname(node) == "ShaderNodeRGB") {
-                    val out = bf.listItems(node.sub("outputs")).firstOrNull() ?: continue
-                    val c = socketColor(out) ?: continue
-                    val score = 10f + saturation(c) * 4f
-                    if (score > bestScore) { bestScore = score; best = c }
+                val id = idname(node)
+                if (id == "ShaderNodeRGB") {
+                    val o = bf.listItems(node.sub("outputs")).firstOrNull() ?: continue
+                    val c = socketColor(o) ?: continue
+                    val label = ((node.str("label") ?: "") + " " + (node.str("name") ?: "")).lowercase()
+                    var score = 8f + bonus + saturation(c) * 4f
+                    if (TINT_GOOD.any { it in label }) score += 5f
+                    if (TINT_BAD.any { it in label }) score -= 10f
+                    out.add(score to c)
                     continue
                 }
                 for ((sa, sock) in bf.listWithAddresses(node.sub("inputs"))) {
                     if (sa in linked) continue
                     val c = socketColor(sock) ?: continue
                     val n = (sock.str("name") ?: "").lowercase()
-                    var score = saturation(c) * 4f
+                    var score = bonus + saturation(c) * 4f
                     if (TINT_GOOD.any { it in n }) score += 5f
                     if (TINT_BAD.any { it in n }) score -= 10f
                     if (saturation(c) < 0.03f) score -= 3f
-                    if (score > bestScore) { bestScore = score; best = c }
+                    out.add(score to c)
+                }
+                if ((id == "ShaderNodeGroup" || id == "ShaderNodeCustomGroup") && depth < 3) {
+                    val treeAddr = node.ptr("id")
+                    if (treeAddr != 0L) {
+                        bf.inOwnerOf(treeAddr) {
+                            val tree = bf.viewAt(treeAddr)
+                            if (tree != null) {
+                                val inner = bf.listWithAddresses(tree.sub("nodes"))
+                                val innerLinks = bf.listItems(tree.sub("links"))
+                                collectTints(inner.map { it.first }.toSet(), inner.toMap(), innerLinks, bonus - 1f, depth + 1, out)
+                            }
+                        }
+                    }
                 }
             }
-            return if (bestScore > -2f) best else null
         }
 
         fun saturation(c: FloatArray): Float = maxOf(c[0], c[1], c[2]) - minOf(c[0], c[1], c[2])
