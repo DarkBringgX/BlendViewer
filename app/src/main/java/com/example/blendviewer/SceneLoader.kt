@@ -15,6 +15,8 @@ class SceneMaterial(
     /** Decoded texture; the renderer uploads it and then releases it. */
     @Volatile var texture: Bitmap?,
     val alphaClip: Boolean,
+    /** Human-readable summary of how the texture was chosen (shown in the Materials panel). */
+    val info: String = "",
 )
 
 /** A run of triangles in the index buffer that share one material. */
@@ -67,6 +69,20 @@ object SceneLoader {
 
     private val DEFAULT_COLOR = floatArrayOf(0.75f, 0.75f, 0.75f)
 
+    /** Name fragments that suggest a non-color map (normal, masks, roughness...). */
+    private val BAD = arrayOf(
+        "normal", "nrm", "_n.", "_nm", "rough", "metal", "spec", "_ao", "occlusion", "height", "disp",
+        "bump", "mask", "msk", "opacity", "emis", "orm", "_r.", "_m.", "gloss", "atos", "octd", "srm",
+        "detail", "cavity", "curv", "sss", "translucen", "thick", "flow", "_id", "noise",
+    )
+
+    /** Name fragments that suggest a color (albedo) map. */
+    private val GOOD = arrayOf(
+        "base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.", "albd", "albm", "alba", "_alb",
+    )
+
+    private class Candidate(val image: Long, val name: String, val target: String, val score: Int)
+
     fun load(bf: BlendFile): SceneMesh = Loader(bf).run()
 
     private class Loader(val bf: BlendFile) {
@@ -74,6 +90,7 @@ object SceneLoader {
         val materials = ArrayList<SceneMaterial>()
         val materialIndex = HashMap<Long, Int>()
         val imageCache = HashMap<Long, Bitmap?>()
+        val imageStatus = HashMap<Long, String>()
         val missingImages = LinkedHashSet<String>()
         val unsupportedImages = LinkedHashSet<String>()
         var ddsImages = 0
@@ -162,7 +179,7 @@ object SceneLoader {
         }
 
         fun resolveMaterial(addr: Long): SceneMaterial {
-            val mat = bf.viewAt(addr) ?: return SceneMaterial("default", DEFAULT_COLOR, null, false)
+            val mat = bf.viewAt(addr) ?: return SceneMaterial("default", DEFAULT_COLOR, null, false, "default (no material)")
             val name = (mat.sub("id")?.str("name") ?: "MAmaterial").removePrefix("MA")
 
             var color: FloatArray? = null
@@ -172,13 +189,14 @@ object SceneLoader {
             val viewportIsDefault = abs(vr - 0.8f) < 0.01f && abs(vg - 0.8f) < 0.01f && abs(vb - 0.8f) < 0.01f
             if (!viewportIsDefault && vr + vg + vb > 0.02f) color = floatArrayOf(vr, vg, vb)
 
-            var imageAddr = 0L
             var alphaLinked = false
+            val candidates = ArrayList<Candidate>()
             val tree = if (mat.int("use_nodes") != 0) bf.viewAt(mat.ptr("nodetree")) else null
             if (tree != null) {
                 val nodes = bf.listWithAddresses(tree.sub("nodes"))
                 val links = bf.listItems(tree.sub("links"))
                 val byAddr = nodes.toMap()
+                val upstream = HashSet<Long>()
                 val shader = nodes.firstOrNull { idname(it.second).startsWith("ShaderNodeBsdfPrincipled") }?.second
                     ?: nodes.firstOrNull { idname(it.second) == "ShaderNodeBsdfDiffuse" }?.second
                     ?: nodes.firstOrNull { idname(it.second) == "ShaderNodeEmission" }?.second
@@ -191,62 +209,73 @@ object SceneLoader {
                             if (dv.has("value") && color == null) color = dv.floats("value", 3)
                         }
                         val link = links.firstOrNull { it.ptr("tosock") == base.first }
-                        if (link != null) imageAddr = findImageUpstream(link.ptr("fromnode"), byAddr, links)
+                        if (link != null) upstream.addAll(nodesUpstream(link.ptr("fromnode"), links))
                     }
                     val alpha = sockets.firstOrNull { it.second.str("name") == "Alpha" }
                     if (alpha != null) alphaLinked = links.any { it.ptr("tosock") == alpha.first }
                 }
-                if (imageAddr == 0L) imageAddr = bestImageNode(nodes)
+
+                // Every image texture node is a candidate; score them by name, by the
+                // socket they feed, and by whether they lead into Base Color.
+                for ((nodeAddr, node) in nodes) {
+                    if (idname(node) != "ShaderNodeTexImage") continue
+                    val img = node.ptr("id")
+                    if (img == 0L) continue
+                    val imageName = (bf.viewAt(img)?.sub("id")?.str("name") ?: "IM?").removePrefix("IM")
+                    val target = links.firstOrNull { it.ptr("fromnode") == nodeAddr }?.let { l ->
+                        val toNode = byAddr[l.ptr("tonode")]
+                        val sock = toNode?.let { tn ->
+                            bf.listWithAddresses(tn.sub("inputs")).firstOrNull { it.first == l.ptr("tosock") }?.second?.str("name")
+                        }
+                        sock ?: ""
+                    } ?: ""
+                    var score = nameScore(imageName.lowercase() + " " + (node.str("name") ?: "").lowercase())
+                    val t = target.lowercase()
+                    if (GOOD.any { it.trim('_', '.') in t } || "base" in t || "color" in t) score += 6
+                    if (BAD.any { it.trim('_', '.').length > 2 && it.trim('_', '.') in t }) score -= 6
+                    if (nodeAddr in upstream) score += 4
+                    candidates.add(Candidate(img, imageName, target, score))
+                }
             }
 
+            val best = candidates.maxByOrNull { it.score }?.takeIf { it.score > -5 }
             val blend = mat.int("blend_method")
             val alphaClip = alphaLinked || (mat.has("blend_method") && blend != 0)
-            val texture = if (imageAddr != 0L) loadImage(imageAddr) else null
-            return SceneMaterial(name, color ?: pastel(name), texture, alphaClip)
+            val texture = best?.let { loadImage(it.image) }
+
+            val info = StringBuilder()
+            info.append(name).append(" → ")
+            if (best == null) info.append("no texture") else info.append(best.name).append(" (").append(imageStatus[best.image] ?: "?").append(")")
+            for (c in candidates.sortedByDescending { it.score }) {
+                if (c === best) continue
+                info.append("\n    · ").append(c.name)
+                if (c.target.isNotEmpty()) info.append(" → ").append(c.target)
+                info.append("  [").append(c.score).append("]")
+            }
+            if (best != null && best.target.isNotEmpty()) info.append("\n    (chosen image feeds: ").append(best.target).append(")")
+            return SceneMaterial(name, color ?: pastel(name), texture, alphaClip, info.toString())
         }
 
         fun idname(node: SView) = node.str("idname") ?: ""
 
-        /** Follows links backwards from [start] until an Image Texture node is found. */
-        fun findImageUpstream(start: Long, byAddr: Map<Long, SView>, links: List<SView>): Long {
+        /** All node addresses that feed into [start], directly or indirectly. */
+        fun nodesUpstream(start: Long, links: List<SView>): Set<Long> {
             val queue = ArrayDeque<Long>()
             val seen = HashSet<Long>()
             queue.add(start)
-            var steps = 0
-            while (queue.isNotEmpty() && steps++ < 128) {
+            while (queue.isNotEmpty() && seen.size < 512) {
                 val a = queue.removeFirst()
                 if (!seen.add(a)) continue
-                val node = byAddr[a] ?: continue
-                if (idname(node) == "ShaderNodeTexImage" && node.ptr("id") != 0L) return node.ptr("id")
                 for (l in links) if (l.ptr("tonode") == a) queue.add(l.ptr("fromnode"))
             }
-            return 0L
+            return seen
         }
 
-        /** Picks the image node that most looks like a color (albedo) map. */
-        fun bestImageNode(nodes: List<Pair<Long, SView>>): Long {
-            var best = 0L
-            var bestScore = Int.MIN_VALUE
-            for ((_, node) in nodes) {
-                if (idname(node) != "ShaderNodeTexImage") continue
-                val id = node.ptr("id")
-                if (id == 0L) continue
-                val imageName = bf.viewAt(id)?.sub("id")?.str("name")?.lowercase() ?: ""
-                val label = (imageName + " " + (node.str("name") ?: "").lowercase())
-                var score = 0
-                for (bad in arrayOf("normal", "nrm", "_n.", "_nm", "rough", "metal", "spec", "_ao", "occlusion",
-                    "height", "disp", "bump", "mask", "opacity", "emis", "orm", "_r.", "_m.", "gloss")) {
-                    if (bad in label) score -= 10
-                }
-                for (good in arrayOf("base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.")) {
-                    if (good in label) score += 5
-                }
-                if (score > bestScore) {
-                    bestScore = score
-                    best = id
-                }
-            }
-            return if (bestScore > -10) best else 0L
+        fun nameScore(label: String): Int {
+            var score = 0
+            for (bad in BAD) if (bad in label) score -= 10
+            for (good in GOOD) if (good in label) score += 5
+            return score
         }
 
         fun loadImage(addr: Long): Bitmap? {
@@ -259,6 +288,8 @@ object SceneLoader {
                 null
             }
             imageCache[addr] = result
+            if (result != null) imageStatus[addr] = "${result.width}×${result.height}"
+            else if (!imageStatus.containsKey(addr)) imageStatus[addr] = "couldn't load"
             return result
         }
 
@@ -270,16 +301,20 @@ object SceneLoader {
             val pf = bf.viewAt(pfAddr)
             if (pf == null) {
                 missingImages.add(name)
+                imageStatus[addr] = "not packed"
                 return null
             }
             val bytes = bf.byteArray(pf.ptr("data"), pf.int("size"))
             if (bytes == null) {
                 missingImages.add(name)
+                imageStatus[addr] = "not packed"
                 return null
             }
             val bmp = TextureDecoder.decode(bytes, MAX_TEXTURE_SIZE)
             if (bmp == null) {
-                if (unsupportedImages.add(name) && TextureDecoder.isDds(bytes)) ddsImages++
+                val dds = TextureDecoder.isDds(bytes)
+                if (unsupportedImages.add(name) && dds) ddsImages++
+                imageStatus[addr] = if (dds) "DDS, not supported" else "unsupported format"
             }
             return bmp
         }

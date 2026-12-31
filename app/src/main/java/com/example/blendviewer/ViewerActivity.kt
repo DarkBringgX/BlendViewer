@@ -11,8 +11,10 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
 
@@ -21,6 +23,9 @@ class ViewerActivity : Activity() {
     private lateinit var glView: GLSurfaceView
     private lateinit var status: TextView
     private lateinit var spinner: ProgressBar
+    private lateinit var materialsButton: Button
+    private lateinit var materialsPanel: ScrollView
+    private lateinit var materialsText: TextView
     private val renderer = MeshRenderer()
 
     private var lastX = 0f
@@ -47,12 +52,38 @@ class ViewerActivity : Activity() {
             text = "Loading model…"
         }
         spinner = ProgressBar(this)
+        materialsText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setTextIsSelectable(true)
+            setPadding(pad, pad, pad, pad)
+        }
+        materialsPanel = ScrollView(this).apply {
+            setBackgroundColor(Color.argb(225, 20, 20, 22))
+            visibility = View.GONE
+            addView(materialsText)
+        }
+        materialsButton = Button(this).apply {
+            text = "Materials"
+            visibility = View.GONE
+            setOnClickListener {
+                val show = materialsPanel.visibility != View.VISIBLE
+                materialsPanel.visibility = if (show) View.VISIBLE else View.GONE
+                text = if (show) "Close" else "Materials"
+            }
+        }
 
         val root = FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(glView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(status, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
             addView(spinner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+            addView(materialsPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply {
+                bottomMargin = (64 * resources.displayMetrics.density).toInt()
+            })
+            addView(materialsButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(pad, pad, pad, pad)
+            })
         }
         setContentView(root)
         setUpTouch()
@@ -87,6 +118,11 @@ class ViewerActivity : Activity() {
         sb.append("Drag to rotate · pinch to zoom · two fingers to pan · double-tap to reset")
         for (n in scene.notes) sb.append('\n').append(n)
         status.text = sb
+        materialsText.text = buildString {
+            append("Texture chosen for each material, then the other images it uses with their scores.\n\n")
+            for (m in scene.materials) append(m.info).append("\n\n")
+        }
+        materialsButton.visibility = View.VISIBLE
         glView.queueEvent { renderer.setScene(scene) }
         glView.requestRender()
     }
