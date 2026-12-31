@@ -2,6 +2,7 @@
 
 A small Android app that opens Blender `.blend` files and shows:
 
+- a 3D view of the model (rotate, zoom, pan)
 - the embedded preview thumbnail
 - the Blender version the file was saved with
 - every named object, mesh, material, collection, camera, light, image, etc.
@@ -27,8 +28,7 @@ and with both the classic header and the Blender 5.0+ header.
 
 ## Limits / next steps
 
-- It does not render the 3D scene. To do that, read the `ME` (mesh) blocks'
-  vertex positions and face data using the same SDNA schema, then draw them
-  with OpenGL ES or a library like Filament/SceneView.
+- The 3D view shows base meshes with material viewport colors. Modifiers
+  (mirror, subdivision...), shape keys, armature poses and textures aren't applied.
 - The preview only appears if the file was saved with a preview image
   (Blender's default).

@@ -21,6 +21,10 @@ class MainActivity : Activity() {
     private lateinit var preview: ImageView
     private lateinit var infoText: TextView
     private lateinit var spinner: ProgressBar
+    private lateinit var viewButton: Button
+
+    private var currentPath: String? = null
+    private var currentName: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -29,6 +33,11 @@ class MainActivity : Activity() {
         val openButton = Button(this).apply {
             text = "Open .blend file"
             setOnClickListener { pickFile() }
+        }
+        viewButton = Button(this).apply {
+            text = "View in 3D"
+            visibility = View.GONE
+            setOnClickListener { open3D() }
         }
         spinner = ProgressBar(this).apply { visibility = View.GONE }
         preview = ImageView(this).apply {
@@ -40,13 +49,14 @@ class MainActivity : Activity() {
             textSize = 15f
             setTextIsSelectable(true)
             text = "Pick a .blend file to see its preview image, Blender version, " +
-                "and the objects, meshes, materials and other data inside it."
+                "the objects, meshes and materials inside it, and a 3D view of the model."
         }
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             addView(openButton)
+            addView(viewButton)
             addView(spinner)
             addView(preview, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = pad
@@ -87,23 +97,38 @@ class MainActivity : Activity() {
         if (requestCode == REQUEST_OPEN && resultCode == RESULT_OK) data?.data?.let { load(it) }
     }
 
+    private fun open3D() {
+        val path = currentPath ?: return
+        startActivity(
+            Intent(this, ViewerActivity::class.java)
+                .putExtra(ViewerActivity.EXTRA_PATH, path)
+                .putExtra(ViewerActivity.EXTRA_TITLE, currentName)
+        )
+    }
+
     private fun load(uri: Uri) {
         val name = displayName(uri)
         spinner.visibility = View.VISIBLE
         preview.visibility = View.GONE
+        viewButton.visibility = View.GONE
+        currentPath = null
         infoText.text = "Reading $name…"
 
         Thread {
             val result = runCatching {
-                val stream = contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Couldn't open the file.")
-                stream.use { BlendParser.parse(it) }
+                val (file, compression) = BlendFile.copyToCache(this@MainActivity, uri)
+                val info = BlendFile.open(file).use { BlendSummary.read(it, compression) }
+                file.path to info
             }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 spinner.visibility = View.GONE
                 result.fold(
-                    onSuccess = { show(name, it) },
+                    onSuccess = { (path, info) ->
+                        currentPath = path
+                        currentName = name
+                        show(name, info)
+                    },
                     onFailure = { infoText.text = "Couldn't read $name:\n${it.message ?: it.javaClass.simpleName}" },
                 )
             }
@@ -117,6 +142,7 @@ class MainActivity : Activity() {
             preview.setImageBitmap(bmp)
             preview.visibility = View.VISIBLE
         }
+        viewButton.visibility = if (info.meshObjectCount > 0) View.VISIBLE else View.GONE
 
         val sb = StringBuilder()
         sb.append(fileName).append("\n\n")
@@ -125,11 +151,10 @@ class MainActivity : Activity() {
         sb.append(if (info.pointerSize == 8) "64-bit" else "32-bit")
             .append(", ").append(if (info.littleEndian) "little-endian" else "big-endian")
             .append(", ").append(info.blockCount).append(" blocks\n")
+        sb.append("Mesh objects: ").append(info.meshObjectCount).append('\n')
         if (pixels == null) sb.append("No preview image was saved in this file.\n")
 
-        if (info.datablocks.isEmpty()) {
-            sb.append("\nNo named data found.")
-        }
+        if (info.datablocks.isEmpty()) sb.append("\nNo named data found.")
         for ((category, names) in info.datablocks) {
             sb.append("\n").append(category).append(" (").append(names.size).append(")\n")
             for (n in names) sb.append("  • ").append(n).append('\n')
@@ -138,8 +163,12 @@ class MainActivity : Activity() {
     }
 
     private fun displayName(uri: Uri): String {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0)?.let { return it }
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.let { return it }
+            }
+        } catch (e: Exception) {
+            // Fall through to the path.
         }
         return uri.lastPathSegment ?: "file"
     }

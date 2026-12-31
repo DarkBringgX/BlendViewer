@@ -25,9 +25,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build debug APK
+        shell: bash
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+          set +e
+          ./gradlew assembleDebug --console=plain 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ $status -ne 0 ]; then
+            # Surface compiler errors as an annotation so they're readable without logs.
+            msg=$(grep -E '^e: |error:|What went wrong|> ' build.log | head -60 | sed -e 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Build failed::$msg"
+            exit $status
+          fi
 
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk BlendViewer.apk
