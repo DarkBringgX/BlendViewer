@@ -12,7 +12,9 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -26,6 +28,7 @@ class ViewerActivity : Activity() {
     private lateinit var materialsButton: Button
     private lateinit var materialsPanel: ScrollView
     private lateinit var materialsText: TextView
+    private lateinit var materialsList: LinearLayout
     private val renderer = MeshRenderer()
 
     private var lastX = 0f
@@ -58,10 +61,14 @@ class ViewerActivity : Activity() {
             setTextIsSelectable(true)
             setPadding(pad, pad, pad, pad)
         }
-        materialsPanel = ScrollView(this).apply {
-            setBackgroundColor(Color.argb(225, 20, 20, 22))
-            visibility = View.GONE
+        materialsList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             addView(materialsText)
+        }
+        materialsPanel = ScrollView(this).apply {
+            setBackgroundColor(Color.argb(200, 20, 20, 22))
+            visibility = View.GONE
+            addView(materialsList)
         }
         materialsButton = Button(this).apply {
             text = "Materials"
@@ -118,9 +125,35 @@ class ViewerActivity : Activity() {
         sb.append("Drag to rotate · pinch to zoom · two fingers to pan · double-tap to reset")
         for (n in scene.notes) sb.append('\n').append(n)
         status.text = sb
-        materialsText.text = buildString {
-            append("Texture chosen for each material, then the other images it uses with their scores.\n\n")
-            for (m in scene.materials) append(m.info).append("\n\n")
+        materialsText.text = "Untick a material to hide it. Texture chosen for each material, " +
+            "then the other images it uses with their scores."
+        val tris = IntArray(scene.materials.size)
+        for (b in scene.batches) if (b.material in tris.indices) tris[b.material] += b.count / 3
+        val visible = BooleanArray(scene.materials.size) { !scene.materials[it].hidden }
+        renderer.setVisibility(visible)
+        val pad = (12 * resources.displayMetrics.density).toInt()
+        for ((i, m) in scene.materials.withIndex()) {
+            if (tris[i] == 0) continue
+            val c = m.color
+            materialsList.addView(CheckBox(this).apply {
+                text = "${m.name}  (${String.format("%,d", tris[i])} triangles)"
+                setTextColor(Color.rgb((c[0] * 255).toInt().coerceIn(90, 255), (c[1] * 255).toInt().coerceIn(90, 255), (c[2] * 255).toInt().coerceIn(90, 255)))
+                textSize = 14f
+                isChecked = visible[i]
+                setPadding(pad / 2, pad / 2, pad, 0)
+                setOnCheckedChangeListener { _, checked ->
+                    visible[i] = checked
+                    renderer.setVisibility(visible.copyOf())
+                    glView.requestRender()
+                }
+            })
+            materialsList.addView(TextView(this).apply {
+                setTextColor(Color.rgb(200, 200, 200))
+                textSize = 11f
+                setTextIsSelectable(true)
+                setPadding(pad * 3, 0, pad, pad)
+                text = m.info.substringAfter('\n', "").trimEnd().ifEmpty { m.info }
+            })
         }
         materialsButton.visibility = View.VISIBLE
         glView.queueEvent { renderer.setScene(scene) }

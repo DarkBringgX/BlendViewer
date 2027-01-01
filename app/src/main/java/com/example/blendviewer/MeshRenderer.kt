@@ -39,6 +39,12 @@ class MeshRenderer : GLSurfaceView.Renderer {
     private var uTex = 0
     private var textures = IntArray(0)
     private var drawScene: SceneMesh? = null
+    @Volatile private var visibility: BooleanArray? = null
+
+    /** Which materials to draw (index = material). Null draws all that aren't hidden. */
+    fun setVisibility(v: BooleanArray) {
+        visibility = v
+    }
     private var vbo = 0
     private var ibo = 0
     private var indexCount = 0
@@ -162,7 +168,10 @@ class MeshRenderer : GLSurfaceView.Renderer {
         val s = drawScene ?: return
         for (b in s.batches) {
             val mat = s.materials.getOrNull(b.material)
-            if (mat?.hidden == true) continue
+            val vis = visibility
+            if (vis != null && b.material in vis.indices) {
+                if (!vis[b.material]) continue
+            } else if (mat?.hidden == true) continue
             val c = mat?.color ?: floatArrayOf(0.75f, 0.75f, 0.75f)
             GLES30.glUniform3f(uColor, c[0], c[1], c[2])
             val tex = textures.getOrElse(b.material) { 0 }
