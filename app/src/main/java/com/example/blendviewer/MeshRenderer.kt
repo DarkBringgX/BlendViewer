@@ -37,6 +37,13 @@ class MeshRenderer : GLSurfaceView.Renderer {
     private var uHasTex = 0
     private var uAlphaClip = 0
     private var uTex = 0
+    private var uMaskSel = 0
+    private var uOccSel = 0
+    private var uUp = 0
+    private var uA2C = 0
+
+    /** Set by the EGL config chooser: true if the surface has 4x multisampling. */
+    @Volatile var multisampled = false
     private var textures = IntArray(0)
     private var drawScene: SceneMesh? = null
     @Volatile private var visibility: BooleanArray? = null
@@ -104,6 +111,10 @@ class MeshRenderer : GLSurfaceView.Renderer {
         uHasTex = GLES30.glGetUniformLocation(program, "uHasTex")
         uAlphaClip = GLES30.glGetUniformLocation(program, "uAlphaClip")
         uTex = GLES30.glGetUniformLocation(program, "uTex")
+        uMaskSel = GLES30.glGetUniformLocation(program, "uMaskSel")
+        uOccSel = GLES30.glGetUniformLocation(program, "uOccSel")
+        uUp = GLES30.glGetUniformLocation(program, "uUp")
+        uA2C = GLES30.glGetUniformLocation(program, "uA2C")
         textures = IntArray(0)
         vbo = 0
         ibo = 0
@@ -153,6 +164,8 @@ class MeshRenderer : GLSurfaceView.Renderer {
         GLES30.glUseProgram(program)
         GLES30.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
         GLES30.glUniformMatrix4fv(uView, 1, false, view, 0)
+        // World up (Blender +Z) in view space, for sky/ground ambient light.
+        GLES30.glUniform3f(uUp, view[8], view[9], view[10])
         GLES30.glUniform1i(uTex, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
@@ -182,6 +195,14 @@ class MeshRenderer : GLSurfaceView.Renderer {
             }
             GLES30.glUniform1f(uHasTex, mode)
             GLES30.glUniform1f(uAlphaClip, if (tex != 0 && mat?.alphaClip == true) 1f else 0f)
+            val mc = mat?.maskChannel ?: 0
+            val oc = mat?.occlusionChannel ?: 2
+            GLES30.glUniform4f(uMaskSel, if (mc == 0) 1f else 0f, if (mc == 1) 1f else 0f, if (mc == 2) 1f else 0f, if (mc == 3) 1f else 0f)
+            GLES30.glUniform4f(uOccSel, if (oc == 0) 1f else 0f, if (oc == 1) 1f else 0f, if (oc == 2) 1f else 0f, if (oc == 3) 1f else 0f)
+            // Soft strand edges: alpha-to-coverage for cut-out materials when multisampling is on.
+            val soft = multisampled && (mode == 2f || (mode == 1f && mat?.alphaClip == true))
+            GLES30.glUniform1f(uA2C, if (soft) 1f else 0f)
+            if (soft) GLES30.glEnable(GLES30.GL_SAMPLE_ALPHA_TO_COVERAGE) else GLES30.glDisable(GLES30.GL_SAMPLE_ALPHA_TO_COVERAGE)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
             GLES30.glDrawElements(GLES30.GL_TRIANGLES, b.count, GLES30.GL_UNSIGNED_INT, b.first * 4)
         }
@@ -283,13 +304,17 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
 out vec3 vNormal;
 out vec2 vUv;
+out vec3 vViewPos;
 void main() {
     gl_Position = uMvp * vec4(aPos, 1.0);
     vNormal = mat3(uView) * aNormal;
+    vViewPos = (uView * vec4(aPos, 1.0)).xyz;
     vUv = aUv;
 }
 """
 
+        // Lighting is done in linear space (like Blender) with a warm key light, a cool fill
+        // light, sky/ground ambient, a soft highlight and a faint rim, all relative to the view.
         // Blender's UV origin is bottom-left; Android bitmaps start at the top row.
         private const val FRAGMENT_SHADER = """#version 300 es
 precision mediump float;
@@ -297,26 +322,56 @@ uniform vec3 uColor;
 uniform float uHasTex;
 uniform float uAlphaClip;
 uniform sampler2D uTex;
+uniform vec4 uMaskSel;
+uniform vec4 uOccSel;
+uniform vec3 uUp;
+uniform float uA2C;
 in vec3 vNormal;
 in vec2 vUv;
+in vec3 vViewPos;
 out vec4 fragColor;
+
 void main() {
-    vec4 base = vec4(uColor, 1.0);
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec3 base = uColor;
+    float alpha = 1.0;
+    float occ = 1.0;
     if (uHasTex > 1.5) {
-        // Mask texture (e.g. ATOS): red = coverage, blue = occlusion; color from the tint.
-        vec4 m = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
-        if (m.r < 0.4) discard;
-        base = vec4(uColor * (0.45 + 0.55 * m.b), 1.0);
+        vec4 m = texture(uTex, uv);
+        alpha = dot(m, uMaskSel);
+        occ = 0.55 + 0.45 * dot(m, uOccSel);
     } else if (uHasTex > 0.5) {
-        base = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
-        if (uAlphaClip > 0.5 && base.a < 0.4) discard;
+        vec4 t = texture(uTex, uv);
+        base = t.rgb;
+        if (uAlphaClip > 0.5) alpha = t.a;
     }
+    if (uA2C > 0.5) {
+        if (alpha < 0.04) discard;
+        alpha = clamp((alpha - 0.2) / 0.5, 0.0, 1.0);
+    } else {
+        if (alpha < 0.35) discard;
+        alpha = 1.0;
+    }
+
+    vec3 albedo = pow(base, vec3(2.2)) * occ;
+    vec3 V = normalize(-vViewPos);
     vec3 n = normalize(vNormal);
-    vec3 key = normalize(vec3(0.35, 0.55, 1.0));
-    float diffuse = abs(dot(n, key));
-    float rim = abs(n.z);
-    float light = 0.32 + 0.58 * diffuse + 0.12 * rim;
-    fragColor = vec4(base.rgb * light, 1.0);
+    if (dot(n, V) < 0.0) n = -n; // light back faces as if they faced us
+
+    vec3 key = normalize(vec3(0.45, 0.6, 0.75));
+    vec3 fill = normalize(vec3(-0.65, -0.15, 0.55));
+    float dk = max(dot(n, key), 0.0);
+    float df = max(dot(n, fill), 0.0);
+    float hemi = dot(n, normalize(uUp)) * 0.5 + 0.5;
+    vec3 ambient = mix(vec3(0.07, 0.065, 0.065), vec3(0.20, 0.21, 0.24), hemi);
+    vec3 light = ambient + vec3(1.0, 0.96, 0.90) * dk * 0.95 + vec3(0.50, 0.56, 0.68) * df * 0.35;
+
+    vec3 h = normalize(key + V);
+    float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.18 * occ;
+    float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.12;
+
+    vec3 col = albedo * light + vec3(spec) + vec3(0.55, 0.6, 0.7) * rim;
+    fragColor = vec4(pow(col, vec3(1.0 / 2.2)), alpha);
 }
 """
     }

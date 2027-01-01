@@ -19,6 +19,9 @@ class SceneMaterial(
     val maskMode: Boolean = false,
     /** See-through surface (glass, cornea): not drawn, so it doesn't hide what's behind it. */
     var hidden: Boolean = false,
+    /** Mask mode: which texture channel (0=R..3=A) is coverage, and which is occlusion. */
+    var maskChannel: Int = 0,
+    var occlusionChannel: Int = 2,
     /** Human-readable summary of how the texture was chosen (shown in the Materials panel). */
     var info: String = "",
 )
@@ -84,6 +87,8 @@ object SceneLoader {
     private val GOOD = arrayOf(
         "base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.", "albd", "albm", "alba", "_alb",
     )
+
+    private val PASS_NODES = setOf("NodeReroute", "ShaderNodeMath", "ShaderNodeInvert", "ShaderNodeMapRange", "ShaderNodeClamp", "ShaderNodeValToRGB")
 
     private val SEE_THROUGH_NODES = setOf(
         "ShaderNodeBsdfGlass", "ShaderNodeBsdfTransparent", "ShaderNodeBsdfRefraction", "ShaderNodeVolumePrincipled",
@@ -339,6 +344,7 @@ object SceneLoader {
             var alphaSock: Pair<Long, SView>? = null
             var baseFromImage = false
             var baseLinked = false
+            var traceChannel = -1
             val treeAddr = mat.ptr("nodetree")
             val candidates = ArrayList<Candidate>()
             val tree = if (mat.int("use_nodes") != 0) bf.viewAt(mat.ptr("nodetree")) else null
@@ -370,6 +376,7 @@ object SceneLoader {
                     if (alpha != null) {
                         alphaSock = alpha
                         alphaLinked = links.any { it.ptr("tosock") == alpha.first }
+                        traceChannel = traceAlphaChannel(alpha.first, byAddr, links)
                         if (!alphaLinked) socketFloat(alpha.second)?.let { if (it < 0.5f) seeThrough = true }
                     }
                     val transmission = sockets.firstOrNull {
@@ -473,7 +480,15 @@ object SceneLoader {
             if (seeThrough) info.append("\n    (see-through: not drawn)")
             info.append("\n    color: ").append(finalColor.joinToString(", ") { "%.2f".format(it) })
             info.append(if (source.isNotEmpty()) source else if (guessedHair) " (no tint found: default hair color)" else if (tint != null) " (tint from nodes)" else if (defaultColor != null) " (Base Color)" else if (viewportColor != null) " (viewport)" else " (auto)")
-            return SceneMaterial(name, finalColor, texture, alphaClip, maskMode, seeThrough, info.toString())
+            var maskChannel = 0
+            var occChannel = 2
+            if (maskMode && texture != null) {
+                maskChannel = if (traceChannel >= 0) traceChannel else guessCoverageChannel(texture)
+                occChannel = if (maskChannel == 2) 1 else 2
+                info.append("\n    (hair coverage from ").append("RGBA"[maskChannel])
+                    .append(if (traceChannel >= 0) " channel, linked to Alpha)" else " channel, guessed from the image)")
+            }
+            return SceneMaterial(name, finalColor, texture, alphaClip, maskMode, seeThrough, maskChannel, occChannel, info.toString())
         }
 
         fun idname(node: SView) = node.str("idname") ?: ""
@@ -605,6 +620,55 @@ object SceneLoader {
             for (bad in BAD) if (bad in label) score -= 10
             for (good in GOOD) if (good in label) score += 5
             return score
+        }
+
+        /**
+         * Follows the link into a shader's Alpha input back to an image channel:
+         * an Image Texture's Alpha output (3) or a Separate Color output (0..2).
+         */
+        fun traceAlphaChannel(alphaSockAddr: Long, byAddr: Map<Long, SView>, links: List<SView>): Int {
+            var link = links.firstOrNull { it.ptr("tosock") == alphaSockAddr } ?: return -1
+            repeat(12) {
+                val node = byAddr[link.ptr("fromnode")] ?: return -1
+                val id = idname(node)
+                val outs = bf.listWithAddresses(node.sub("outputs"))
+                val outIdx = outs.indexOfFirst { it.first == link.ptr("fromsock") }
+                when {
+                    id == "ShaderNodeTexImage" -> return if (outIdx == 1) 3 else -1
+                    id.startsWith("ShaderNodeSeparate") -> return if (outIdx in 0..2) outIdx else -1
+                    id in PASS_NODES -> {
+                        val ins = bf.listWithAddresses(node.sub("inputs"))
+                        val next = ins.firstNotNullOfOrNull { s -> links.firstOrNull { it.ptr("tosock") == s.first } } ?: return -1
+                        link = next
+                    }
+                    else -> return -1
+                }
+            }
+            return -1
+        }
+
+        /** The channel that looks most like a coverage mask: the one with the most empty pixels. */
+        fun guessCoverageChannel(bmp: Bitmap): Int {
+            val low = IntArray(4)
+            var total = 0
+            val stepX = maxOf(1, bmp.width / 96)
+            val stepY = maxOf(1, bmp.height / 96)
+            var y = 0
+            while (y < bmp.height) {
+                var x = 0
+                while (x < bmp.width) {
+                    val p = bmp.getPixel(x, y)
+                    if ((p shr 16) and 0xFF < 40) low[0]++
+                    if ((p shr 8) and 0xFF < 40) low[1]++
+                    if (p and 0xFF < 40) low[2]++
+                    if ((p ushr 24) < 40) low[3]++
+                    total++
+                    x += stepX
+                }
+                y += stepY
+            }
+            val best = (0..3).maxByOrNull { low[it] } ?: 0
+            return if (low[best] > total * 0.05) best else 0
         }
 
         /** Full-resolution pixels of a packed image, for the shader baker. */

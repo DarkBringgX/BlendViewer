@@ -42,7 +42,7 @@ class ViewerActivity : Activity() {
 
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
-            setEGLConfigChooser(8, 8, 8, 8, 24, 0)
+            setEGLConfigChooser(MsaaConfigChooser { renderer.multisampled = it })
             preserveEGLContextOnPause = true
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
@@ -228,5 +228,41 @@ class ViewerActivity : Activity() {
     companion object {
         const val EXTRA_PATH = "path"
         const val EXTRA_TITLE = "title"
+    }
+}
+
+/** Picks a 4x multisampled config (smooth edges), falling back to plainer ones. */
+private class MsaaConfigChooser(private val onChosen: (Boolean) -> Unit) : GLSurfaceView.EGLConfigChooser {
+    override fun chooseConfig(egl: javax.microedition.khronos.egl.EGL10, display: javax.microedition.khronos.egl.EGLDisplay):
+        javax.microedition.khronos.egl.EGLConfig {
+        val es3 = 0x40 // EGL_OPENGL_ES3_BIT_KHR
+        val attempts = listOf(
+            Triple(4, 24, es3), Triple(0, 24, es3), Triple(0, 16, es3), Triple(0, 16, 4),
+        )
+        for ((samples, depth, renderable) in attempts) {
+            val a = ArrayList<Int>()
+            a += listOf(
+                javax.microedition.khronos.egl.EGL10.EGL_RED_SIZE, 8,
+                javax.microedition.khronos.egl.EGL10.EGL_GREEN_SIZE, 8,
+                javax.microedition.khronos.egl.EGL10.EGL_BLUE_SIZE, 8,
+                javax.microedition.khronos.egl.EGL10.EGL_DEPTH_SIZE, depth,
+                javax.microedition.khronos.egl.EGL10.EGL_RENDERABLE_TYPE, renderable,
+            )
+            if (samples > 0) a += listOf(
+                javax.microedition.khronos.egl.EGL10.EGL_SAMPLE_BUFFERS, 1,
+                javax.microedition.khronos.egl.EGL10.EGL_SAMPLES, samples,
+            )
+            a += javax.microedition.khronos.egl.EGL10.EGL_NONE
+            val configs = arrayOfNulls<javax.microedition.khronos.egl.EGLConfig>(1)
+            val num = IntArray(1)
+            if (egl.eglChooseConfig(display, a.toIntArray(), configs, 1, num) && num[0] > 0) {
+                val c = configs[0]
+                if (c != null) {
+                    onChosen(samples > 0)
+                    return c
+                }
+            }
+        }
+        throw IllegalArgumentException("No suitable OpenGL ES configuration on this device.")
     }
 }
