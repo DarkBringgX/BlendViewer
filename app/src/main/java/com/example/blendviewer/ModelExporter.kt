@@ -41,6 +41,8 @@ object ModelExporter {
         /** Per new vertex: 4 bone indices (-1 = none) and weights; null if no skeleton. */
         val bones: IntArray?,
         val weights: FloatArray?,
+        /** Bones to export (only ones that move the mesh, plus their parents). */
+        val skeleton: List<SceneBone>,
     )
 
     private fun prepare(scene: SceneMesh, usePose: Boolean, visible: BooleanArray?): Prepared {
@@ -157,7 +159,27 @@ object ModelExporter {
                 weights[k * 4 + q] = vw.getOrElse(v * 4 + q) { 0f }
             }
         }
-        return Prepared(data, mats, tris, verts, uvs, textures, alpha, bones, weights)
+        // Keep only bones that deform something, and their ancestors, so tools see the real
+        // skeleton rather than hundreds of face/cloth helper bones.
+        var skeleton = emptyList<SceneBone>()
+        if (bones != null && weights != null) {
+            val keep = BooleanArray(scene.bones.size)
+            for (q in bones.indices) {
+                var b = bones[q]
+                if (b < 0 || weights[q] <= 0f) continue
+                while (b >= 0 && !keep[b]) { keep[b] = true; b = scene.bones[b].parent }
+            }
+            val newIdx = IntArray(scene.bones.size) { -1 }
+            val list = ArrayList<SceneBone>()
+            for ((i, b) in scene.bones.withIndex()) {
+                if (!keep[i]) continue
+                newIdx[i] = list.size
+                list.add(SceneBone(b.name, if (b.parent >= 0) newIdx[b.parent] else -1, b.restHead, b.restTail, b.poseHead, b.poseTail))
+            }
+            for (q in bones.indices) if (bones[q] >= 0) bones[q] = newIdx[bones[q]]
+            skeleton = list
+        }
+        return Prepared(data, mats, tris, verts, uvs, textures, alpha, bones, weights, skeleton)
     }
 
     /** Hair and similar: tint color, with the mask channel as alpha. */
@@ -279,11 +301,11 @@ object ModelExporter {
             }
             flush()
             // Skeleton: joint 0 is a root at the origin, joint k+1 is scene bone k.
-            val skinned = p.bones != null && p.weights != null && scene.bones.isNotEmpty()
+            val skinned = p.bones != null && p.weights != null && p.skeleton.isNotEmpty()
             var jointView = -1
             var weightView = -1
             var ibmView = -1
-            val heads = scene.bones.map { b ->
+            val heads = p.skeleton.map { b ->
                 val h = if (usePose) b.poseHead else b.restHead
                 floatArrayOf(h[0], h[2], -h[1])
             }
@@ -312,7 +334,7 @@ object ModelExporter {
                 weightView = view(n * 16L, 34962)
                 for (x in wts) putF(x)
                 flush()
-                val joints = 1 + scene.bones.size
+                val joints = 1 + p.skeleton.size
                 ibmView = view(joints * 64L, null)
                 for (j in 0 until joints) {
                     val h = if (j == 0) floatArrayOf(0f, 0f, 0f) else heads[j - 1]
@@ -341,7 +363,7 @@ object ModelExporter {
                 jointsAcc = accessors.length() - 1
                 accessors.put(JSONObject().put("bufferView", weightView).put("componentType", 5126).put("count", n).put("type", "VEC4"))
                 weightsAcc = accessors.length() - 1
-                accessors.put(JSONObject().put("bufferView", ibmView).put("componentType", 5126).put("count", 1 + scene.bones.size).put("type", "MAT4"))
+                accessors.put(JSONObject().put("bufferView", ibmView).put("componentType", 5126).put("count", 1 + p.skeleton.size).put("type", "MAT4"))
                 ibmAcc = accessors.length() - 1
             }
 
@@ -390,12 +412,12 @@ object ModelExporter {
             var skins: JSONArray? = null
             if (skinned) {
                 // Node 1 = root joint, node 2 + k = bone k. Translations are relative to the parent.
-                val children = Array(1 + scene.bones.size) { JSONArray() }
-                for ((k, b) in scene.bones.withIndex()) children[if (b.parent >= 0) b.parent + 1 else 0].put(2 + k)
+                val children = Array(1 + p.skeleton.size) { JSONArray() }
+                for ((k, b) in p.skeleton.withIndex()) children[if (b.parent >= 0) b.parent + 1 else 0].put(2 + k)
                 val root = JSONObject().put("name", "Root")
                 if (children[0].length() > 0) root.put("children", children[0])
                 nodes.put(root)
-                for ((k, b) in scene.bones.withIndex()) {
+                for ((k, b) in p.skeleton.withIndex()) {
                     val h = heads[k]
                     val ph = if (b.parent >= 0) heads[b.parent] else floatArrayOf(0f, 0f, 0f)
                     val node = JSONObject().put("name", b.name)
@@ -406,7 +428,7 @@ object ModelExporter {
                 sceneNodes.put(1)
                 meshNode.put("skin", 0)
                 skins = JSONArray().put(JSONObject().put("name", "Armature").put("skeleton", 1)
-                    .put("joints", JSONArray((1..(1 + scene.bones.size)).toList()))
+                    .put("joints", JSONArray((1..(1 + p.skeleton.size)).toList()))
                     .put("inverseBindMatrices", ibmAcc))
             }
 
@@ -576,7 +598,7 @@ object ModelExporter {
         }
 
         // Bones: a root ("center") first, then the armature, parents before children.
-        val bones = scene.bones
+        val bones = p.skeleton
         w.int(1 + bones.size)
         w.text("センター"); w.text("center")
         w.float(0f); w.float(0f); w.float(0f)
