@@ -127,16 +127,16 @@ class ViewerActivity : Activity() {
         status.text = sb
         materialsText.text = "Untick a material to hide it. Texture chosen for each material, " +
             "then the other images it uses with their scores."
-        val tris = IntArray(scene.materials.size)
-        for (b in scene.batches) if (b.material in tris.indices) tris[b.material] += b.count / 3
+        val matTris = IntArray(scene.materials.size)
+        for (b in scene.batches) if (b.material in matTris.indices) matTris[b.material] += b.count / 3
         val visible = BooleanArray(scene.materials.size) { !scene.materials[it].hidden }
         renderer.setVisibility(visible)
         val pad = (12 * resources.displayMetrics.density).toInt()
         for ((i, m) in scene.materials.withIndex()) {
-            if (tris[i] == 0) continue
+            if (matTris[i] == 0) continue
             val c = m.color
             materialsList.addView(CheckBox(this).apply {
-                text = "${m.name}  (${String.format("%,d", tris[i])} triangles)"
+                text = "${m.name}  (${String.format("%,d", matTris[i])} triangles)"
                 setTextColor(Color.rgb((c[0] * 255).toInt().coerceIn(90, 255), (c[1] * 255).toInt().coerceIn(90, 255), (c[2] * 255).toInt().coerceIn(90, 255)))
                 textSize = 14f
                 isChecked = visible[i]
