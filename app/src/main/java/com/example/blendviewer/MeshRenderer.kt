@@ -46,6 +46,10 @@ class MeshRenderer : GLSurfaceView.Renderer {
     private var uIris = 0
     private var uPupil = 0
 
+    /** User's shine setting: multiplies highlight strength (0 = none, 1 = default, 2 = double). */
+    @Volatile var shineScale = 1f
+    private var uShine = 0
+
     @Volatile private var usePose = false
     @Volatile private var poseDirty = false
 
@@ -132,6 +136,7 @@ class MeshRenderer : GLSurfaceView.Renderer {
         uEye = GLES30.glGetUniformLocation(program, "uEye")
         uIris = GLES30.glGetUniformLocation(program, "uIris")
         uPupil = GLES30.glGetUniformLocation(program, "uPupil")
+        uShine = GLES30.glGetUniformLocation(program, "uShine")
         textures = IntArray(0)
         vbo = 0
         ibo = 0
@@ -191,6 +196,7 @@ class MeshRenderer : GLSurfaceView.Renderer {
         // World up (Blender +Z) in view space, for sky/ground ambient light.
         GLES30.glUniform3f(uUp, view[8], view[9], view[10])
         GLES30.glUniform1i(uTex, 0)
+        GLES30.glUniform1f(uShine, shineScale)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
         val stride = SceneMesh.FLOATS_PER_VERTEX * 4
@@ -363,6 +369,7 @@ uniform float uRough;
 uniform float uEye;
 uniform vec3 uIris;
 uniform float uPupil;
+uniform float uShine;
 in vec3 vNormal;
 in vec2 vUv;
 in vec3 vViewPos;
@@ -415,8 +422,10 @@ void main() {
     vec3 light = ambient + vec3(1.0, 0.96, 0.90) * dk * 0.95 + vec3(0.50, 0.56, 0.68) * df * 0.35;
 
     vec3 h = normalize(key + V);
-    float shininess = mix(220.0, 6.0, uRough);
-    float strength = mix(0.45, 0.025, uRough);
+    // Softer response than before: game roughness maps often read glossier than they look.
+    float rough = clamp(uRough * 0.6 + 0.35, 0.0, 1.0);
+    float shininess = mix(90.0, 6.0, rough);
+    float strength = (0.02 + 0.22 * (1.0 - rough) * (1.0 - rough)) * uShine;
     float spec = pow(max(dot(n, h), 0.0), shininess) * strength * occ;
     float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.12;
 

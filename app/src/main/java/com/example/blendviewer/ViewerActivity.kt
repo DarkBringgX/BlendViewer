@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.io.File
 
@@ -92,6 +93,32 @@ class ViewerActivity : Activity() {
             }
         }
 
+        val shineLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setShadowLayer(4f, 0f, 0f, Color.BLACK)
+            textSize = 12f
+            text = "Shine"
+        }
+        val shine = SeekBar(this).apply {
+            max = 200
+            progress = 100
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    renderer.shineScale = value / 100f
+                    glView.requestRender()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        }
+        val shineRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, 0, pad, 0)
+            addView(shineLabel)
+            addView(shine, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+
         val root = FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(glView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -105,6 +132,9 @@ class ViewerActivity : Activity() {
             })
             addView(poseButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
                 setMargins(pad, pad, pad, pad)
+            })
+            addView(shineRow, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
+                bottomMargin = (72 * resources.displayMetrics.density).toInt()
             })
         }
         setContentView(root)
