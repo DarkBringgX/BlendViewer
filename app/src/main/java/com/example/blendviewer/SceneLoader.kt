@@ -335,6 +335,11 @@ object SceneLoader {
 
             var alphaLinked = false
             var seeThrough = false
+            var baseSock: Pair<Long, SView>? = null
+            var alphaSock: Pair<Long, SView>? = null
+            var baseFromImage = false
+            var baseLinked = false
+            val treeAddr = mat.ptr("nodetree")
             val candidates = ArrayList<Candidate>()
             val tree = if (mat.int("use_nodes") != 0) bf.viewAt(mat.ptr("nodetree")) else null
             if (tree != null) {
@@ -349,9 +354,12 @@ object SceneLoader {
                     val sockets = bf.listWithAddresses(shader.sub("inputs"))
                     val base = sockets.firstOrNull { it.second.str("name") == "Base Color" }
                         ?: sockets.firstOrNull { it.second.str("name") == "Color" }
+                    baseSock = base
                     if (base != null) {
                         val link = links.firstOrNull { it.ptr("tosock") == base.first }
                         if (link != null) {
+                            baseLinked = true
+                            baseFromImage = byAddr[link.ptr("fromnode")]?.let { idname(it) == "ShaderNodeTexImage" } == true
                             upstream.addAll(nodesUpstream(link.ptr("fromnode"), links))
                             tint = findTint(upstream, byAddr, links)
                         } else {
@@ -360,6 +368,7 @@ object SceneLoader {
                     }
                     val alpha = sockets.firstOrNull { it.second.str("name") == "Alpha" }
                     if (alpha != null) {
+                        alphaSock = alpha
                         alphaLinked = links.any { it.ptr("tosock") == alpha.first }
                         if (!alphaLinked) socketFloat(alpha.second)?.let { if (it < 0.5f) seeThrough = true }
                     }
@@ -408,7 +417,21 @@ object SceneLoader {
             val maskMode = best != null && best.score < 0 && tint != null
             val blend = mat.int("blend_method")
             val alphaClip = maskMode || alphaLinked || (mat.has("blend_method") && blend != 0)
-            val texture = best?.let { loadImage(it.image) }
+            // Base Color goes through other nodes (masks, tints, mixes): bake the result.
+            var bakeNote = ""
+            var baked: Bitmap? = null
+            val bs = baseSock
+            if (!maskMode && tree != null && bs != null && baseLinked && !baseFromImage && candidates.isNotEmpty()) {
+                try {
+                    val baker = NodeBaker(bf) { decodeForBake(it) }
+                    val asock = if (alphaLinked) alphaSock else null
+                    baked = baker.bake(treeAddr, tree, bs.first, bs.second, asock?.first ?: 0L, asock?.second, MAX_TEXTURE_SIZE)
+                    if (baked != null) bakeNote = "baked from ${baker.nodeCount} shader nodes (${baked.width}×${baked.height})"
+                } catch (e: Throwable) {
+                    bakeNote = "couldn't bake shader: ${e.javaClass.simpleName}"
+                }
+            }
+            val texture = baked ?: best?.let { loadImage(it.image) }
             val lname2 = name.lowercase()
             if (best == null && SEE_THROUGH_WORDS.any { it in lname2 }) seeThrough = true
             if (tree != null && best == null && nodesOfTree(tree).any { idname(it) in SEE_THROUGH_NODES }) seeThrough = true
@@ -445,6 +468,7 @@ object SceneLoader {
                 info.append("  [").append(c.score).append("]")
             }
             if (best != null && best.target.isNotEmpty()) info.append("\n    (chosen image feeds: ").append(best.target).append(")")
+            if (bakeNote.isNotEmpty()) info.append("\n    (").append(bakeNote).append(")")
             if (maskMode) info.append("\n    (used as a mask with the tint color)")
             if (seeThrough) info.append("\n    (see-through: not drawn)")
             info.append("\n    color: ").append(finalColor.joinToString(", ") { "%.2f".format(it) })
@@ -581,6 +605,27 @@ object SceneLoader {
             for (bad in BAD) if (bad in label) score -= 10
             for (good in GOOD) if (good in label) score += 5
             return score
+        }
+
+        /** Full-resolution pixels of a packed image, for the shader baker. */
+        fun decodeForBake(addr: Long): DecodedImage? = try {
+            bf.inOwnerOf(addr) {
+                val im = bf.viewAt(addr) ?: return@inOwnerOf null
+                var pfAddr = bf.listItems(im.sub("packedfiles")).firstOrNull()?.ptr("packedfile") ?: 0L
+                if (pfAddr == 0L) pfAddr = im.ptr("packedfile")
+                val pf = bf.viewAt(pfAddr) ?: return@inOwnerOf null
+                val bytes = bf.byteArray(pf.ptr("data"), pf.int("size")) ?: return@inOwnerOf null
+                val bmp = TextureDecoder.decode(bytes, MAX_TEXTURE_SIZE) ?: return@inOwnerOf null
+                val px = IntArray(bmp.width * bmp.height)
+                bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                val cs = (im.sub("colorspace_settings")?.str("name") ?: "").lowercase()
+                val linear = "non-color" in cs || "raw" in cs || "linear" in cs || "data" in cs
+                val d = DecodedImage(bmp.width, bmp.height, px, linear)
+                bmp.recycle()
+                d
+            }
+        } catch (e: Throwable) {
+            null
         }
 
         fun loadImage(addr: Long): Bitmap? {
