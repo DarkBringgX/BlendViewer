@@ -18,9 +18,9 @@ class SceneMaterial(
     /** The texture is a mask (e.g. hair ATOS): draw [color], use the red channel as alpha. */
     val maskMode: Boolean = false,
     /** See-through surface (glass, cornea): not drawn, so it doesn't hide what's behind it. */
-    val hidden: Boolean = false,
+    var hidden: Boolean = false,
     /** Human-readable summary of how the texture was chosen (shown in the Materials panel). */
-    val info: String = "",
+    var info: String = "",
 )
 
 /** A run of triangles in the index buffer that share one material. */
@@ -83,6 +83,10 @@ object SceneLoader {
     /** Name fragments that suggest a color (albedo) map. */
     private val GOOD = arrayOf(
         "base", "diff", "albedo", "color", "colour", "_col", "_d.", "_bc", "_c.", "albd", "albm", "alba", "_alb",
+    )
+
+    private val SEE_THROUGH_NODES = setOf(
+        "ShaderNodeBsdfGlass", "ShaderNodeBsdfTransparent", "ShaderNodeBsdfRefraction", "ShaderNodeVolumePrincipled",
     )
 
     private val SEE_THROUGH_WORDS = arrayOf("glass", "cornea", "tearline", "tear_line", "eye_occlusion", "eyeocclusion")
@@ -208,7 +212,7 @@ object SceneLoader {
             // Left / right eye.
             val midX = scleraPts.sumOf { it[0].toDouble() }.toFloat() / scleraPts.size
             val sides = listOf(true, false)
-            class Eye(val c: FloatArray, val d: FloatArray, val irisR: Float, val pupilR: Float)
+            class Eye(val c: FloatArray, val d: FloatArray, val irisR: Float, val pupilR: Float, val r: Float)
             val eyes = HashMap<Boolean, Eye>()
             for (side in sides) {
                 val sp = scleraPts.filter { (it[0] < midX) == side }
@@ -230,9 +234,24 @@ object SceneLoader {
                     }
                     if (r > radius * 0.2f && r < radius * 0.8f) irisR = r
                 }
-                eyes[side] = Eye(c, d, irisR, irisR * 0.42f)
+                eyes[side] = Eye(c, d, irisR, irisR * 0.42f, radius)
             }
             if (eyes.isEmpty()) return
+
+            // Untextured layers wrapped tightly around the eyeballs (wet layer, cornea,
+            // occlusion) are transparent in Blender; drawn solid they hide the eye.
+            for ((mi, m) in materials.withIndex()) {
+                if (m.hidden || m.texture != null || mi in scleraMats || mi in irisMats) continue
+                val pts = points(setOf(mi))
+                if (pts.isEmpty()) continue
+                val near = pts.count { p ->
+                    eyes.values.any { e -> len(p[0] - e.c[0], p[1] - e.c[1], p[2] - e.c[2]) < e.r * 1.6f }
+                }
+                if (near >= pts.size * 0.9) {
+                    m.hidden = true
+                    m.info += "\n    (layer around the eye: treated as see-through, not drawn)"
+                }
+            }
 
             val irisIndex = irisMats.firstOrNull() ?: run {
                 materials.add(SceneMaterial("iris (added)", floatArrayOf(0.30f, 0.20f, 0.12f), null, false, info = "iris (added)"))
@@ -392,7 +411,7 @@ object SceneLoader {
             val texture = best?.let { loadImage(it.image) }
             val lname2 = name.lowercase()
             if (best == null && SEE_THROUGH_WORDS.any { it in lname2 }) seeThrough = true
-            if (tree != null && nodesOfTree(tree).any { idname(it) == "ShaderNodeBsdfGlass" } && best == null) seeThrough = true
+            if (tree != null && best == null && nodesOfTree(tree).any { idname(it) in SEE_THROUGH_NODES }) seeThrough = true
             // Nothing usable from Base Color: try the material's name (eye materials often say
             // "Iris (Dark Brown)", "Sclera"), then any color node in the whole shader.
             var source = ""
