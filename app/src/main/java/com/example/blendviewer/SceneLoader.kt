@@ -1,6 +1,9 @@
 package com.example.blendviewer
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.File
+import java.io.FileOutputStream
 import android.graphics.Color
 import android.opengl.Matrix
 import kotlin.math.abs
@@ -22,6 +25,12 @@ class SceneMaterial(
     /** Mask mode: which texture channel (0=R..3=A) is coverage, and which is occlusion. */
     var maskChannel: Int = 0,
     var occlusionChannel: Int = 2,
+    /** 0 = mirror-like, 1 = fully matte. Controls the size and strength of highlights. */
+    var roughness: Float = 0.5f,
+    /** Sclera: draw a round iris and pupil from the eye-plane coordinates stored in its UVs. */
+    var eyeShader: Boolean = false,
+    var irisColor: FloatArray = floatArrayOf(0.30f, 0.20f, 0.12f),
+    var pupilRatio: Float = 0.42f,
     /** Human-readable summary of how the texture was chosen (shown in the Materials panel). */
     var info: String = "",
 )
@@ -43,6 +52,8 @@ class SceneMesh(
     val batches: List<DrawBatch>,
     val texturedCount: Int,
     val notes: List<String>,
+    /** Same layout as [vertices], with the armature's saved pose applied; null if no pose. */
+    val posedVertices: FloatArray? = null,
 ) {
     companion object {
         const val FLOATS_PER_VERTEX = 8
@@ -59,6 +70,8 @@ class SceneMesh(
 object SceneLoader {
 
     private const val OB_MESH = 1
+    private const val OB_ARMATURE = 25
+    private const val CD_MDEFORMVERT = 2
     private const val CD_MVERT = 0
     private const val CD_MLOOPUV = 16
     private const val CD_MPOLY = 25
@@ -103,9 +116,27 @@ object SceneLoader {
 
     private class Candidate(val image: Long, val name: String, val target: String, val score: Int)
 
-    fun load(bf: BlendFile): SceneMesh = Loader(bf).run()
+    fun load(bf: BlendFile, cacheDir: File? = null): SceneMesh = Loader(bf, cacheDir).run()
 
-    private class Loader(val bf: BlendFile) {
+    private class Loader(val bf: BlendFile, cacheRoot: File?) {
+        /** Folder for baked textures of this particular file, or null. */
+        val bakeDir: File? = cacheRoot?.let { root ->
+            try {
+                var h = 17L
+                for (i in 0 until minOf(bf.blockCount, 4000)) h = h * 31 + bf.address(i) + bf.length(i)
+                val key = "v${bf.version}_${bf.blockCount}_${bf.fileLength}_${java.lang.Long.toHexString(h)}"
+                val all = File(root, "bakes")
+                val dir = File(all, key)
+                dir.mkdirs()
+                dir.setLastModified(System.currentTimeMillis())
+                // Keep the three most recently opened files' bakes.
+                all.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.deleteRecursively() }
+                dir
+            } catch (e: Exception) {
+                null
+            }
+        }
+
         val notes = ArrayList<String>()
         val materials = ArrayList<SceneMaterial>()
         val materialIndex = HashMap<Long, Int>()
@@ -136,6 +167,7 @@ object SceneLoader {
             var shown = 0
             var failed = 0
             var noUv = 0
+            var anyPose = false
             for ((obAddr, ob) in obs) {
                 try {
                     val meAddr = ob.ptr("data")
@@ -149,7 +181,13 @@ object SceneLoader {
                     val slots = materialSlots(ob, obAddr, me, meAddr).map { material(it) }
                         .ifEmpty { listOf(material(0L)) }
                     val m = worldMatrix(bf, ob, 0)
-                    val complete = appendObject(mesh, m, slots, out, batches)
+                    val posed = try {
+                        posedPositions(ob, obAddr, me, meAddr, mesh, m)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (posed != null) anyPose = true
+                    val complete = appendObject(mesh, m, slots, out, batches, posed)
                     shown++
                     if (!complete) {
                         notes.add("The model is very large, so only part of it is shown.")
@@ -163,7 +201,7 @@ object SceneLoader {
                 }
             }
             try {
-                cutScleraHoles(out)
+                prepareEyes(out)
             } catch (e: Exception) {
                 // Purely cosmetic; ignore.
             }
@@ -181,15 +219,17 @@ object SceneLoader {
             return SceneMesh(
                 out.v, out.vc, out.idx, out.ic, out.min, out.max, shown,
                 materials, batches, textured, notes,
+                if (anyPose) out.p else null,
             )
         }
 
         /**
          * Eye rigs often draw the iris on the sclera ball with a shader (or hide it behind the
-         * ball's transparent front), which we can't run. Instead, paint the front of each
-         * sclera ball: triangles near the eye's axis become iris, the center becomes pupil.
+         * ball's transparent front), which we can't run. Instead the sclera's UVs are replaced
+         * by coordinates on a plane facing out of the eye (1.0 = iris edge), and the fragment
+         * shader draws a smooth round iris and pupil from them.
          */
-        fun cutScleraHoles(out: Builder) {
+        fun prepareEyes(out: Builder) {
             val scleraMats = materials.indices.filter { "sclera" in materials[it].name.lowercase() }.toSet()
             if (scleraMats.isEmpty()) return
             val irisMats = materials.indices.filter { "iris" in materials[it].name.lowercase() }.toSet()
@@ -214,17 +254,15 @@ object SceneLoader {
             if (scleraPts.isEmpty()) return
             val irisPts = if (irisMats.isEmpty()) emptyList() else points(irisMats)
 
-            // Left / right eye.
             val midX = scleraPts.sumOf { it[0].toDouble() }.toFloat() / scleraPts.size
-            val sides = listOf(true, false)
-            class Eye(val c: FloatArray, val d: FloatArray, val irisR: Float, val pupilR: Float, val r: Float)
+            class Eye(val c: FloatArray, val d: FloatArray, val e1: FloatArray, val e2: FloatArray, val irisR: Float, val r: Float)
             val eyes = HashMap<Boolean, Eye>()
-            for (side in sides) {
+            for (side in listOf(true, false)) {
                 val sp = scleraPts.filter { (it[0] < midX) == side }
                 if (sp.isEmpty()) continue
                 val c = mean(sp)
                 val radius = sp.map { len(it[0] - c[0], it[1] - c[1], it[2] - c[2]) }.average().toFloat()
-                var d = floatArrayOf(0f, -1f, 0f) // Blender's front view looks along +Y, so the face points -Y
+                var d = floatArrayOf(0f, -1f, 0f) // the face points -Y in Blender's front view
                 var irisR = radius * 0.48f
                 val ip = irisPts.filter { (it[0] < midX) == side }
                 if (ip.isNotEmpty()) {
@@ -239,7 +277,13 @@ object SceneLoader {
                     }
                     if (r > radius * 0.2f && r < radius * 0.8f) irisR = r
                 }
-                eyes[side] = Eye(c, d, irisR, irisR * 0.42f, radius)
+                // Two axes across the eye's front plane.
+                val h = if (abs(d[2]) < 0.9f) floatArrayOf(0f, 0f, 1f) else floatArrayOf(1f, 0f, 0f)
+                var e1 = floatArrayOf(d[1] * h[2] - d[2] * h[1], d[2] * h[0] - d[0] * h[2], d[0] * h[1] - d[1] * h[0])
+                val l1 = len(e1[0], e1[1], e1[2])
+                e1 = floatArrayOf(e1[0] / l1, e1[1] / l1, e1[2] / l1)
+                val e2 = floatArrayOf(d[1] * e1[2] - d[2] * e1[1], d[2] * e1[0] - d[0] * e1[2], d[0] * e1[1] - d[1] * e1[0])
+                eyes[side] = Eye(c, d, e1, e2, irisR, radius)
             }
             if (eyes.isEmpty()) return
 
@@ -258,52 +302,163 @@ object SceneLoader {
                 }
             }
 
-            val irisIndex = irisMats.firstOrNull() ?: run {
-                materials.add(SceneMaterial("iris (added)", floatArrayOf(0.30f, 0.20f, 0.12f), null, false, info = "iris (added)"))
-                materials.size - 1
+            val irisColor = irisMats.firstOrNull()?.let { materials[it].color } ?: floatArrayOf(0.30f, 0.20f, 0.12f)
+            for (mi in scleraMats) {
+                val m = materials[mi]
+                m.eyeShader = true
+                m.irisColor = irisColor
+                m.roughness = 0.12f
+                m.info += "\n    (round iris and pupil drawn on the front of the eyeball)"
             }
-            materials.add(SceneMaterial("pupil (added)", floatArrayOf(0.03f, 0.03f, 0.03f), null, false,
-                info = "pupil (added) → painted on the front of the sclera"))
-            val pupilIndex = materials.size - 1
 
-            val newBatches = ArrayList<DrawBatch>()
-            for (bt in batches) {
-                if (bt.material !in scleraMats) {
-                    newBatches.add(bt)
-                    continue
-                }
-                val rest = ArrayList<Int>()
-                val iris = ArrayList<Int>()
-                val pupil = ArrayList<Int>()
-                var k = bt.first
-                while (k + 2 < bt.first + bt.count) {
-                    val a0 = idx[k]; val a1 = idx[k + 1]; val a2 = idx[k + 2]
-                    val px = (v[a0 * f] + v[a1 * f] + v[a2 * f]) / 3f
-                    val py = (v[a0 * f + 1] + v[a1 * f + 1] + v[a2 * f + 1]) / 3f
-                    val pz = (v[a0 * f + 2] + v[a1 * f + 2] + v[a2 * f + 2]) / 3f
-                    val eye = eyes[px < midX] ?: eyes.values.first()
-                    val rx = px - eye.c[0]; val ry = py - eye.c[1]; val rz = pz - eye.c[2]
+            for (bt in batches) if (bt.material in scleraMats) {
+                for (k in bt.first until bt.first + bt.count) {
+                    val vi = idx[k]
+                    val p = vi * f
+                    val x = v[p]; val y = v[p + 1]; val z = v[p + 2]
+                    val eye = eyes[x < midX] ?: eyes.values.first()
+                    val rx = x - eye.c[0]; val ry = y - eye.c[1]; val rz = z - eye.c[2]
                     val al = rx * eye.d[0] + ry * eye.d[1] + rz * eye.d[2]
-                    val perp = len(rx - al * eye.d[0], ry - al * eye.d[1], rz - al * eye.d[2])
-                    val target = when {
-                        al <= 0f -> rest
-                        perp < eye.pupilR -> pupil
-                        perp < eye.irisR -> iris
-                        else -> rest
+                    val px = rx - al * eye.d[0]; val py = ry - al * eye.d[1]; val pz = rz - al * eye.d[2]
+                    var a = (px * eye.e1[0] + py * eye.e1[1] + pz * eye.e1[2]) / eye.irisR
+                    var b = (px * eye.e2[0] + py * eye.e2[1] + pz * eye.e2[2]) / eye.irisR
+                    if (al < 0f) {
+                        // Back of the ball: push it far outside the iris.
+                        val pl = len(px, py, pz)
+                        if (pl < 1e-6f) { a = 99f; b = 0f } else {
+                            val scale = (2f * eye.r - pl) / pl
+                            a *= scale; b *= scale
+                        }
                     }
-                    target.add(a0); target.add(a1); target.add(a2)
-                    k += 3
-                }
-                var w = bt.first
-                for ((list, mat) in listOf(rest to bt.material, iris to irisIndex, pupil to pupilIndex)) {
-                    if (list.isEmpty()) continue
-                    val start = w
-                    for (x in list) idx[w++] = x
-                    newBatches.add(DrawBatch(start, list.size, mat))
+                    v[p + 6] = a; v[p + 7] = b
+                    out.p[p + 6] = a; out.p[p + 7] = b
                 }
             }
-            batches.clear()
-            batches.addAll(newBatches)
+        }
+
+        // ------------------------------------------------------------ armature pose
+
+        /** Vertex positions in world space with the armature's saved pose applied, or null. */
+        fun posedPositions(ob: SView, obAddr: Long, me: SView, meAddr: Long, mesh: RawMesh, meshWorld: FloatArray): FloatArray? {
+            var armAddr = bf.inOwnerOf(obAddr) {
+                bf.listItems(ob.sub("modifiers")).firstOrNull {
+                    it.def.name == "ArmatureModifierData" && (it.int("mode") and 1) != 0 && it.ptr("object") != 0L
+                }?.ptr("object") ?: 0L
+            }
+            if (armAddr == 0L) {
+                val par = ob.ptr("parent")
+                if (par != 0L && bf.viewAt(par)?.int("type") == OB_ARMATURE) armAddr = par
+            }
+            if (armAddr == 0L) return null
+            val arm = bf.viewAt(armAddr) ?: return null
+
+            val poseMats = bf.inOwnerOf(armAddr) {
+                val pose = bf.viewAt(arm.ptr("pose"))
+                bf.listItems(pose?.sub("chanbase")).associate { (it.str("name") ?: "") to it.floats("pose_mat", 16) }
+            }
+            if (poseMats.isEmpty()) return null
+            val armData = arm.ptr("data")
+            val restMats = HashMap<String, FloatArray>()
+            bf.inOwnerOf(armData) {
+                fun walk(list: SView?, depth: Int) {
+                    if (depth > 64) return
+                    for (bone in bf.listItems(list)) {
+                        restMats[bone.str("name") ?: ""] = bone.floats("arm_mat", 16)
+                        walk(bone.sub("childbase"), depth + 1)
+                    }
+                }
+                walk(bf.viewAt(armData)?.sub("bonebase"), 0)
+            }
+
+            val groupNames = bf.inOwnerOf(meAddr) { bf.listItems(me.sub("vertex_group_names")).map { it.str("name") ?: "" } }
+                .ifEmpty { bf.inOwnerOf(obAddr) { bf.listItems(ob.sub("defbase")).map { it.str("name") ?: "" } } }
+            if (groupNames.isEmpty()) return null
+
+            val armWorld = worldMatrix(bf, arm, 0)
+            val armInv = FloatArray(16)
+            if (!Matrix.invertM(armInv, 0, armWorld, 0)) return null
+            val toArm = mul(armInv, meshWorld)
+            // Per vertex group: mesh local -> posed world.
+            val groupMats = Array(groupNames.size) { g ->
+                val pm = poseMats[groupNames[g]]
+                val rm = restMats[groupNames[g]]
+                if (pm == null || rm == null) null else {
+                    val ri = FloatArray(16)
+                    if (!Matrix.invertM(ri, 0, rm, 0)) null else mul(armWorld, mul(pm, mul(ri, toArm)))
+                }
+            }
+            if (groupMats.all { it == null }) return null
+
+            val nv = mesh.positions.size / 3
+            val dv = bf.inOwnerOf(meAddr) { readDeformVerts(me, nv) } ?: return null
+            val (offs, groups, weights) = dv
+            val pos = mesh.positions
+            val out = FloatArray(nv * 3)
+            var maxDelta = 0f
+            for (k in 0 until nv) {
+                val x = pos[k * 3]; val y = pos[k * 3 + 1]; val z = pos[k * 3 + 2]
+                val rx = meshWorld[0] * x + meshWorld[4] * y + meshWorld[8] * z + meshWorld[12]
+                val ry = meshWorld[1] * x + meshWorld[5] * y + meshWorld[9] * z + meshWorld[13]
+                val rz = meshWorld[2] * x + meshWorld[6] * y + meshWorld[10] * z + meshWorld[14]
+                var sx = 0f; var sy = 0f; var sz = 0f; var sw = 0f
+                for (t in offs[k] until offs[k + 1]) {
+                    val w = weights[t]
+                    if (w <= 0f) continue
+                    val mm = groupMats.getOrNull(groups[t]) ?: continue
+                    sx += w * (mm[0] * x + mm[4] * y + mm[8] * z + mm[12])
+                    sy += w * (mm[1] * x + mm[5] * y + mm[9] * z + mm[13])
+                    sz += w * (mm[2] * x + mm[6] * y + mm[10] * z + mm[14])
+                    sw += w
+                }
+                if (sw > 1e-6f) {
+                    out[k * 3] = sx / sw; out[k * 3 + 1] = sy / sw; out[k * 3 + 2] = sz / sw
+                } else {
+                    out[k * 3] = rx; out[k * 3 + 1] = ry; out[k * 3 + 2] = rz
+                }
+                maxDelta = maxOf(maxDelta, abs(out[k * 3] - rx), abs(out[k * 3 + 1] - ry), abs(out[k * 3 + 2] - rz))
+            }
+            return if (maxDelta > 1e-4f) out else null
+        }
+
+        /** Vertex group weights: per-vertex offsets into parallel group/weight arrays. */
+        fun readDeformVerts(me: SView, nv: Int): Triple<IntArray, IntArray, FloatArray>? {
+            val vl = layers(bf, me.sub("vdata"))
+            val addr = vl.firstOrNull { it.type == CD_MDEFORMVERT }?.data ?: me.ptrOf("dvert")
+            val i = bf.blockAt(addr)
+            if (i < 0) return null
+            val def = bf.structOf(i) ?: return null
+            if (!def.fields.containsKey("dw") || bf.length(i) < nv.toLong() * def.size) return null
+            val buf = bf.read(i, nv.toLong() * def.size)
+            val offs = IntArray(nv + 1)
+            var groups = IntArray(nv * 2)
+            var weights = FloatArray(nv * 2)
+            var count = 0
+            for (k in 0 until nv) {
+                offs[k] = count
+                val dvv = SView(bf, def, buf, k * def.size)
+                val dw = dvv.ptr("dw")
+                val tot = dvv.int("totweight")
+                if (dw == 0L || tot !in 1..64) continue
+                val j = bf.blockAt(dw)
+                if (j < 0) continue
+                val wd = bf.structOf(j)
+                val stride = wd?.size?.takeIf { it > 0 } ?: 8
+                val fo = wd?.fields?.get("def_nr")?.offset ?: 0
+                val wo = wd?.fields?.get("weight")?.offset ?: 4
+                val b = bf.read(j, tot.toLong() * stride)
+                for (t in 0 until tot) {
+                    if ((t + 1) * stride > b.limit()) break
+                    if (count == groups.size) {
+                        groups = groups.copyOf(groups.size * 2)
+                        weights = weights.copyOf(weights.size * 2)
+                    }
+                    groups[count] = b.getInt(t * stride + fo)
+                    weights[count] = b.getFloat(t * stride + wo)
+                    count++
+                }
+            }
+            offs[nv] = count
+            return Triple(offs, groups, weights)
         }
 
         // ------------------------------------------------------------ materials
@@ -345,6 +500,8 @@ object SceneLoader {
             var baseFromImage = false
             var baseLinked = false
             var traceChannel = -1
+            var roughSock: Pair<Long, SView>? = null
+            var roughLinked = false
             val treeAddr = mat.ptr("nodetree")
             val candidates = ArrayList<Candidate>()
             val tree = if (mat.int("use_nodes") != 0) bf.viewAt(mat.ptr("nodetree")) else null
@@ -378,6 +535,11 @@ object SceneLoader {
                         alphaLinked = links.any { it.ptr("tosock") == alpha.first }
                         traceChannel = traceAlphaChannel(alpha.first, byAddr, links)
                         if (!alphaLinked) socketFloat(alpha.second)?.let { if (it < 0.5f) seeThrough = true }
+                    }
+                    val rough = sockets.firstOrNull { it.second.str("name") == "Roughness" }
+                    if (rough != null) {
+                        roughSock = rough
+                        roughLinked = links.any { it.ptr("tosock") == rough.first }
                     }
                     val transmission = sockets.firstOrNull {
                         val n = it.second.str("name")
@@ -425,17 +587,64 @@ object SceneLoader {
             val blend = mat.int("blend_method")
             val alphaClip = maskMode || alphaLinked || (mat.has("blend_method") && blend != 0)
             // Base Color goes through other nodes (masks, tints, mixes): bake the result.
+            // Bakes are saved in the app cache so the same file opens quickly next time.
             var bakeNote = ""
             var baked: Bitmap? = null
             val bs = baseSock
             if (!maskMode && tree != null && bs != null && baseLinked && !baseFromImage && candidates.isNotEmpty()) {
-                try {
-                    val baker = NodeBaker(bf) { decodeForBake(it) }
-                    val asock = if (alphaLinked) alphaSock else null
-                    baked = baker.bake(treeAddr, tree, bs.first, bs.second, asock?.first ?: 0L, asock?.second, MAX_TEXTURE_SIZE)
-                    if (baked != null) bakeNote = "baked from ${baker.nodeCount} shader nodes (${baked.width}×${baked.height})"
-                } catch (e: Throwable) {
-                    bakeNote = "couldn't bake shader: ${e.javaClass.simpleName}"
+                val cacheFile = bakeDir?.let { File(it, java.lang.Long.toHexString(addr) + if (alphaLinked) ".png" else ".jpg") }
+                if (cacheFile != null && cacheFile.exists()) {
+                    baked = try {
+                        BitmapFactory.decodeFile(cacheFile.path, BitmapFactory.Options().apply {
+                            inPremultiplied = false
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        })
+                    } catch (e: Throwable) {
+                        null
+                    }
+                    if (baked != null) bakeNote = "baked texture loaded from cache (${baked.width}×${baked.height})"
+                }
+                if (baked == null) {
+                    try {
+                        val baker = NodeBaker(bf) { decodeForBake(it) }
+                        val asock = if (alphaLinked) alphaSock else null
+                        baked = baker.bake(treeAddr, tree, bs.first, bs.second, asock?.first ?: 0L, asock?.second, MAX_TEXTURE_SIZE)
+                        if (baked != null) {
+                            bakeNote = "baked from ${baker.nodeCount} shader nodes (${baked.width}×${baked.height})"
+                            if (cacheFile != null) try {
+                                FileOutputStream(cacheFile).use {
+                                    baked.compress(if (alphaLinked) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 93, it)
+                                }
+                            } catch (e: Exception) {
+                                cacheFile.delete()
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        bakeNote = "couldn't bake shader: ${e.javaClass.simpleName}"
+                    }
+                }
+            }
+
+            // Roughness: the socket's value, or the average of whatever feeds it.
+            var roughness = if (maskMode) 0.45f else 0.5f
+            val rs = roughSock
+            if (tree != null && rs != null) {
+                val roughFile = bakeDir?.let { File(it, java.lang.Long.toHexString(addr) + ".rough") }
+                val cached = try { roughFile?.takeIf { it.exists() }?.readText()?.trim()?.toFloatOrNull() } catch (e: Exception) { null }
+                if (cached != null) {
+                    roughness = cached
+                } else {
+                    val r = if (roughLinked) {
+                        try {
+                            NodeBaker(bf) { decodeForBake(it) }.averageFloat(treeAddr, tree, rs.first, rs.second)
+                        } catch (e: Throwable) {
+                            null
+                        }
+                    } else socketFloat(rs.second)
+                    if (r != null && r.isFinite()) {
+                        roughness = r.coerceIn(0f, 1f)
+                        try { roughFile?.writeText(roughness.toString()) } catch (e: Exception) { }
+                    }
                 }
             }
             val texture = baked ?: best?.let { loadImage(it.image) }
@@ -488,7 +697,11 @@ object SceneLoader {
                 info.append("\n    (hair coverage from ").append("RGBA"[maskChannel])
                     .append(if (traceChannel >= 0) " channel, linked to Alpha)" else " channel, guessed from the image)")
             }
-            return SceneMaterial(name, finalColor, texture, alphaClip, maskMode, seeThrough, maskChannel, occChannel, info.toString())
+            info.append("\n    roughness: ").append("%.2f".format(roughness))
+            return SceneMaterial(
+                name, finalColor, texture, alphaClip, maskMode, seeThrough, maskChannel, occChannel,
+                roughness = roughness, info = info.toString(),
+            )
         }
 
         fun idname(node: SView) = node.str("idname") ?: ""
@@ -958,19 +1171,28 @@ object SceneLoader {
 
     private class Builder {
         var v = FloatArray(SceneMesh.FLOATS_PER_VERTEX * 65536)
+        /** Posed copy of [v] (same layout). */
+        var p = FloatArray(SceneMesh.FLOATS_PER_VERTEX * 65536)
         var vc = 0
         var idx = IntArray(3 * 65536)
         var ic = 0
         val min = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
         val max = floatArrayOf(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
 
-        fun addVertex(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float, u: Float, w: Float): Int {
+        fun addVertex(rest: FloatArray, rn: FloatArray, posed: FloatArray, pn: FloatArray, i: Int, u: Float, w: Float): Int {
             val f = SceneMesh.FLOATS_PER_VERTEX
-            if ((vc + 1) * f > v.size) v = v.copyOf(v.size * 2)
-            val p = vc * f
-            v[p] = x; v[p + 1] = y; v[p + 2] = z
-            v[p + 3] = nx; v[p + 4] = ny; v[p + 5] = nz
-            v[p + 6] = u; v[p + 7] = w
+            if ((vc + 1) * f > v.size) {
+                v = v.copyOf(v.size * 2)
+                p = p.copyOf(p.size * 2)
+            }
+            val o = vc * f
+            val x = rest[i * 3]; val y = rest[i * 3 + 1]; val z = rest[i * 3 + 2]
+            v[o] = x; v[o + 1] = y; v[o + 2] = z
+            v[o + 3] = rn[i * 3]; v[o + 4] = rn[i * 3 + 1]; v[o + 5] = rn[i * 3 + 2]
+            v[o + 6] = u; v[o + 7] = w
+            p[o] = posed[i * 3]; p[o + 1] = posed[i * 3 + 1]; p[o + 2] = posed[i * 3 + 2]
+            p[o + 3] = pn[i * 3]; p[o + 4] = pn[i * 3 + 1]; p[o + 5] = pn[i * 3 + 2]
+            p[o + 6] = u; p[o + 7] = w
             if (x < min[0]) min[0] = x; if (y < min[1]) min[1] = y; if (z < min[2]) min[2] = z
             if (x > max[0]) max[0] = x; if (y > max[1]) max[1] = y; if (z > max[2]) max[2] = z
             return vc++
@@ -990,6 +1212,7 @@ object SceneLoader {
         slots: List<Int>,
         out: Builder,
         batches: MutableList<DrawBatch>,
+        posed: FloatArray?,
     ): Boolean {
         val pos = mesh.positions
         val nv = pos.size / 3
@@ -1017,36 +1240,42 @@ object SceneLoader {
         }
 
         // Smooth vertex normals from area-weighted face normals.
-        val vn = FloatArray(nv * 3)
-        for (f in mesh.faceStart.indices) {
-            if (!faceValid(f)) continue
-            val s = mesh.faceStart[f]
-            val v0 = corners[s]
-            for (k in 1 until mesh.faceSize[f] - 1) {
-                val v1 = corners[s + k]
-                val v2 = corners[s + k + 1]
-                val ax = wp[v1 * 3] - wp[v0 * 3]
-                val ay = wp[v1 * 3 + 1] - wp[v0 * 3 + 1]
-                val az = wp[v1 * 3 + 2] - wp[v0 * 3 + 2]
-                val bx = wp[v2 * 3] - wp[v0 * 3]
-                val by = wp[v2 * 3 + 1] - wp[v0 * 3 + 1]
-                val bz = wp[v2 * 3 + 2] - wp[v0 * 3 + 2]
-                val nx = ay * bz - az * by
-                val ny = az * bx - ax * bz
-                val nz = ax * by - ay * bx
-                for (vi in intArrayOf(v0, v1, v2)) {
-                    vn[vi * 3] += nx; vn[vi * 3 + 1] += ny; vn[vi * 3 + 2] += nz
+        fun normals(w: FloatArray): FloatArray {
+            val vn = FloatArray(nv * 3)
+            for (f in mesh.faceStart.indices) {
+                if (!faceValid(f)) continue
+                val s = mesh.faceStart[f]
+                val v0 = corners[s]
+                for (k in 1 until mesh.faceSize[f] - 1) {
+                    val v1 = corners[s + k]
+                    val v2 = corners[s + k + 1]
+                    val ax = w[v1 * 3] - w[v0 * 3]
+                    val ay = w[v1 * 3 + 1] - w[v0 * 3 + 1]
+                    val az = w[v1 * 3 + 2] - w[v0 * 3 + 2]
+                    val bx = w[v2 * 3] - w[v0 * 3]
+                    val by = w[v2 * 3 + 1] - w[v0 * 3 + 1]
+                    val bz = w[v2 * 3 + 2] - w[v0 * 3 + 2]
+                    val nx = ay * bz - az * by
+                    val ny = az * bx - ax * bz
+                    val nz = ax * by - ay * bx
+                    for (vi in intArrayOf(v0, v1, v2)) {
+                        vn[vi * 3] += nx; vn[vi * 3 + 1] += ny; vn[vi * 3 + 2] += nz
+                    }
                 }
             }
-        }
-        for (i in 0 until nv) {
-            val l = sqrt(vn[i * 3] * vn[i * 3] + vn[i * 3 + 1] * vn[i * 3 + 1] + vn[i * 3 + 2] * vn[i * 3 + 2])
-            if (l > 1e-20f) {
-                vn[i * 3] /= l; vn[i * 3 + 1] /= l; vn[i * 3 + 2] /= l
-            } else {
-                vn[i * 3 + 2] = 1f
+            for (i in 0 until nv) {
+                val l = sqrt(vn[i * 3] * vn[i * 3] + vn[i * 3 + 1] * vn[i * 3 + 1] + vn[i * 3 + 2] * vn[i * 3 + 2])
+                if (l > 1e-20f) {
+                    vn[i * 3] /= l; vn[i * 3 + 1] /= l; vn[i * 3 + 2] /= l
+                } else {
+                    vn[i * 3 + 2] = 1f
+                }
             }
+            return vn
         }
+        val vn = normals(wp)
+        val pp = posed ?: wp
+        val pn = if (posed != null) normals(posed) else vn
 
         val faceMat = mesh.faceMat
         fun slotOf(f: Int): Int {
@@ -1070,11 +1299,7 @@ object SceneLoader {
                     val vi = corners[c]
                     val u = if (uv != null && c * 2 + 1 < uv.size) uv[c * 2] else 0f
                     val w = if (uv != null && c * 2 + 1 < uv.size) uv[c * 2 + 1] else 0f
-                    out.addVertex(
-                        wp[vi * 3], wp[vi * 3 + 1], wp[vi * 3 + 2],
-                        vn[vi * 3], vn[vi * 3 + 1], vn[vi * 3 + 2],
-                        u, w,
-                    )
+                    out.addVertex(wp, vn, pp, pn, vi, u, w)
                 }
                 for (k in 1 until n - 1) out.addTriangle(base, base + k, base + k + 1)
                 if (out.ic / 3 >= MAX_TRIANGLES) {

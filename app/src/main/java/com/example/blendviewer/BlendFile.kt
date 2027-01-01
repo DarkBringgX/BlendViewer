@@ -31,6 +31,7 @@ class BlendFile private constructor(
 ) : Closeable {
 
     val order: ByteOrder = if (littleEndian) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN
+    val fileLength: Long get() = raf.length()
     private val channel = raf.channel
 
     var blockCount = 0

@@ -438,6 +438,23 @@ class NodeBaker(
         }
     }
 
+    /** Average of the value reaching [sockAddr] over the texture, as a single number. */
+    fun averageFloat(treeAddr: Long, tree: SView, sockAddr: Long, sock: SView, grid: Int = 48): Float? {
+        val ctx = makeCtx(treeAddr, tree, emptyList(), 0)
+        val root = resolveInput(ctx, sockAddr, sock)
+        if (root is In.Const) return if (root.isColor) (root.v[0] + root.v[1] + root.v[2]) / 3f else root.v[0]
+        val r = Runner(nodes.toList(), images.toList())
+        var sum = 0.0
+        var id = 0
+        for (y in 0 until grid) for (x in 0 until grid) {
+            r.u = (x + 0.5f) / grid
+            r.v = (y + 0.5f) / grid
+            r.cur = ++id
+            sum += r.readF(root)
+        }
+        return (sum / (grid * grid)).toFloat()
+    }
+
     companion object {
         private val SRGB_TO_LINEAR = FloatArray(256) { i ->
             val c = i / 255f

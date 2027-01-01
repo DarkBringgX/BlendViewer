@@ -41,6 +41,19 @@ class MeshRenderer : GLSurfaceView.Renderer {
     private var uOccSel = 0
     private var uUp = 0
     private var uA2C = 0
+    private var uRough = 0
+    private var uEye = 0
+    private var uIris = 0
+    private var uPupil = 0
+
+    @Volatile private var usePose = false
+    @Volatile private var poseDirty = false
+
+    /** Switches between the rest pose and the armature's saved pose. */
+    fun setUsePose(on: Boolean) {
+        usePose = on
+        poseDirty = true
+    }
 
     /** Set by the EGL config chooser: true if the surface has 4x multisampling. */
     @Volatile var multisampled = false
@@ -115,6 +128,10 @@ class MeshRenderer : GLSurfaceView.Renderer {
         uOccSel = GLES30.glGetUniformLocation(program, "uOccSel")
         uUp = GLES30.glGetUniformLocation(program, "uUp")
         uA2C = GLES30.glGetUniformLocation(program, "uA2C")
+        uRough = GLES30.glGetUniformLocation(program, "uRough")
+        uEye = GLES30.glGetUniformLocation(program, "uEye")
+        uIris = GLES30.glGetUniformLocation(program, "uIris")
+        uPupil = GLES30.glGetUniformLocation(program, "uPupil")
         textures = IntArray(0)
         vbo = 0
         ibo = 0
@@ -156,6 +173,13 @@ class MeshRenderer : GLSurfaceView.Renderer {
         }
         toUpload?.let { upload(it) }
         if (indexCount == 0) return
+        if (poseDirty) {
+            poseDirty = false
+            drawScene?.let { sc ->
+                val data = if (usePose) sc.posedVertices ?: sc.vertices else sc.vertices
+                uploadVertices(sc, data)
+            }
+        }
 
         Matrix.setLookAtM(view, 0, eye[0], eye[1], eye[2], tgt[0], tgt[1], tgt[2], 0f, 0f, 1f)
         Matrix.perspectiveM(proj, 0, FOV, asp, near, far)
@@ -202,6 +226,11 @@ class MeshRenderer : GLSurfaceView.Renderer {
             // Soft strand edges: alpha-to-coverage for cut-out materials when multisampling is on.
             val soft = multisampled && (mode == 2f || (mode == 1f && mat?.alphaClip == true))
             GLES30.glUniform1f(uA2C, if (soft) 1f else 0f)
+            GLES30.glUniform1f(uRough, mat?.roughness ?: 0.5f)
+            GLES30.glUniform1f(uEye, if (mat?.eyeShader == true) 1f else 0f)
+            val ic = mat?.irisColor ?: floatArrayOf(0.3f, 0.2f, 0.12f)
+            GLES30.glUniform3f(uIris, ic[0], ic[1], ic[2])
+            GLES30.glUniform1f(uPupil, mat?.pupilRatio ?: 0.42f)
             if (soft) GLES30.glEnable(GLES30.GL_SAMPLE_ALPHA_TO_COVERAGE) else GLES30.glDisable(GLES30.GL_SAMPLE_ALPHA_TO_COVERAGE)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
             GLES30.glDrawElements(GLES30.GL_TRIANGLES, b.count, GLES30.GL_UNSIGNED_INT, b.first * 4)
@@ -220,12 +249,7 @@ class MeshRenderer : GLSurfaceView.Renderer {
         vbo = ids[0]
         ibo = ids[1]
 
-        val fpv = SceneMesh.FLOATS_PER_VERTEX
-        val vBytes = s.vertexCount * fpv * 4
-        val vb = ByteBuffer.allocateDirect(vBytes).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        vb.put(s.vertices, 0, s.vertexCount * fpv).position(0)
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
-        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vBytes, vb, GLES30.GL_STATIC_DRAW)
+        uploadVertices(s, if (usePose) s.posedVertices ?: s.vertices else s.vertices)
 
         val iBytes = s.indexCount * 4
         val ib = ByteBuffer.allocateDirect(iBytes).order(ByteOrder.nativeOrder()).asIntBuffer()
@@ -266,6 +290,15 @@ class MeshRenderer : GLSurfaceView.Renderer {
             bmp.recycle()
         }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
+    private fun uploadVertices(s: SceneMesh, data: FloatArray) {
+        val fpv = SceneMesh.FLOATS_PER_VERTEX
+        val vBytes = s.vertexCount * fpv * 4
+        val vb = ByteBuffer.allocateDirect(vBytes).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        vb.put(data, 0, s.vertexCount * fpv).position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vBytes, vb, GLES30.GL_STATIC_DRAW)
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -326,6 +359,10 @@ uniform vec4 uMaskSel;
 uniform vec4 uOccSel;
 uniform vec3 uUp;
 uniform float uA2C;
+uniform float uRough;
+uniform float uEye;
+uniform vec3 uIris;
+uniform float uPupil;
 in vec3 vNormal;
 in vec2 vUv;
 in vec3 vViewPos;
@@ -344,6 +381,17 @@ void main() {
         vec4 t = texture(uTex, uv);
         base = t.rgb;
         if (uAlphaClip > 0.5) alpha = t.a;
+    }
+    if (uEye > 0.5) {
+        // Round iris and pupil from eye-plane coordinates (1.0 = iris edge), anti-aliased.
+        float r = length(vUv);
+        float w = max(fwidth(r) * 1.2, 0.01);
+        float iris = 1.0 - smoothstep(1.0 - w, 1.0 + w, r);
+        float pupil = 1.0 - smoothstep(uPupil - w, uPupil + w, r);
+        vec3 ic = uIris * mix(0.6, 1.35, smoothstep(uPupil, 0.9, r));
+        ic *= 1.0 - 0.55 * smoothstep(0.78, 1.0, r); // darker limbal ring
+        base = mix(base, ic, iris);
+        base = mix(base, vec3(0.015), pupil);
     }
     if (uA2C > 0.5) {
         if (alpha < 0.04) discard;
@@ -367,7 +415,9 @@ void main() {
     vec3 light = ambient + vec3(1.0, 0.96, 0.90) * dk * 0.95 + vec3(0.50, 0.56, 0.68) * df * 0.35;
 
     vec3 h = normalize(key + V);
-    float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.18 * occ;
+    float shininess = mix(220.0, 6.0, uRough);
+    float strength = mix(0.45, 0.025, uRough);
+    float spec = pow(max(dot(n, h), 0.0), shininess) * strength * occ;
     float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.12;
 
     vec3 col = albedo * light + vec3(spec) + vec3(0.55, 0.6, 0.7) * rim;

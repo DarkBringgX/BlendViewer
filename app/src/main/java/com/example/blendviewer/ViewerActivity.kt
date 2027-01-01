@@ -26,6 +26,8 @@ class ViewerActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var spinner: ProgressBar
     private lateinit var materialsButton: Button
+    private lateinit var poseButton: Button
+    private var poseOn = false
     private lateinit var materialsPanel: ScrollView
     private lateinit var materialsText: TextView
     private lateinit var materialsList: LinearLayout
@@ -80,6 +82,16 @@ class ViewerActivity : Activity() {
             }
         }
 
+        poseButton = Button(this).apply {
+            visibility = View.GONE
+            setOnClickListener {
+                poseOn = !poseOn
+                text = if (poseOn) "Rest pose" else "Saved pose"
+                renderer.setUsePose(poseOn)
+                glView.requestRender()
+            }
+        }
+
         val root = FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(glView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -91,6 +103,9 @@ class ViewerActivity : Activity() {
             addView(materialsButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
                 setMargins(pad, pad, pad, pad)
             })
+            addView(poseButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(pad, pad, pad, pad)
+            })
         }
         setContentView(root)
         setUpTouch()
@@ -100,7 +115,7 @@ class ViewerActivity : Activity() {
             return
         }
         Thread {
-            val result = runCatching { BlendFile.open(File(path)).use { SceneLoader.load(it) } }
+            val result = runCatching { BlendFile.open(File(path)).use { SceneLoader.load(it, cacheDir) } }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 spinner.visibility = View.GONE
@@ -156,6 +171,13 @@ class ViewerActivity : Activity() {
             })
         }
         materialsButton.visibility = View.VISIBLE
+        if (scene.posedVertices != null) {
+            // Blender shows the saved pose by default.
+            poseOn = true
+            renderer.setUsePose(true)
+            poseButton.text = "Rest pose"
+            poseButton.visibility = View.VISIBLE
+        }
         glView.queueEvent { renderer.setScene(scene) }
         glView.requestRender()
     }
