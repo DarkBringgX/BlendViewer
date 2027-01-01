@@ -38,6 +38,9 @@ object ModelExporter {
         /** Per exported material: texture to write (or null), and whether it needs alpha. */
         val textures: List<Bitmap?>,
         val alpha: List<Boolean>,
+        /** Per new vertex: 4 bone indices (-1 = none) and weights; null if no skeleton. */
+        val bones: IntArray?,
+        val weights: FloatArray?,
     )
 
     private fun prepare(scene: SceneMesh, usePose: Boolean, visible: BooleanArray?): Prepared {
@@ -67,7 +70,54 @@ object ModelExporter {
                 newIndex[v]
             }
         }
-        val verts = order.toIntArray()
+        // Merge corners that are the same vertex (same position, normal and UV): the scene
+        // stores one vertex per face corner, which would triple the vertex count.
+        val n0 = order.size
+        fun bits(v: Int, c: Int) = java.lang.Float.floatToRawIntBits(data[v * F + c])
+        fun same(a: Int, b: Int): Boolean {
+            for (c in 0 until F) if (data[a * F + c] != data[b * F + c]) return false
+            if (vertMat[a] != vertMat[b] && (scene.materials[vertMat[a]].eyeShader || scene.materials[vertMat[b]].eyeShader)) return false
+            return true
+        }
+        val keys = LongArray(n0) { k ->
+            val v = order[k]
+            var h = 17
+            for (c in 0 until F) h = h * 31 + bits(v, c)
+            (h.toLong() shl 32) or k.toLong()
+        }
+        keys.sort()
+        val rep = IntArray(n0) { it }
+        var i = 0
+        while (i < n0) {
+            var j = i
+            val h = keys[i] ushr 32
+            while (j < n0 && (keys[j] ushr 32) == h) j++
+            for (a in i until j) {
+                val ka = (keys[a] and 0xFFFFFFFFL).toInt()
+                if (rep[ka] != ka) continue
+                for (b in a + 1 until j) {
+                    val kb = (keys[b] and 0xFFFFFFFFL).toInt()
+                    if (rep[kb] == kb && same(order[ka], order[kb])) rep[kb] = ka
+                }
+            }
+            i = j
+        }
+        // Lowest index in each group is its representative; number them in order.
+        val finalId = IntArray(n0)
+        val uniq = ArrayList<Int>()
+        for (k in 0 until n0) {
+            var r = rep[k]
+            while (rep[r] != r) r = rep[r]
+            if (r > k) { rep[r] = k; rep[k] = k; r = k }
+            if (r == k) {
+                finalId[k] = uniq.size
+                uniq.add(order[k])
+            } else {
+                finalId[k] = finalId[r]
+            }
+        }
+        for (t in tris) for (q in t.indices) t[q] = finalId[t[q]]
+        val verts = uniq.toIntArray()
 
         val uvs = FloatArray(verts.size * 2)
         for ((k, v) in verts.withIndex()) {
@@ -95,7 +145,19 @@ object ModelExporter {
                 else -> { textures.add(tex); alpha.add(m.alphaClip) }
             }
         }
-        return Prepared(data, mats, tris, verts, uvs, textures, alpha)
+        var bones: IntArray? = null
+        var weights: FloatArray? = null
+        val vb = scene.vertBones
+        val vw = scene.vertWeights
+        if (scene.bones.isNotEmpty() && vb != null && vw != null) {
+            bones = IntArray(verts.size * 4)
+            weights = FloatArray(verts.size * 4)
+            for ((k, v) in verts.withIndex()) for (q in 0 until 4) {
+                bones[k * 4 + q] = vb.getOrElse(v * 4 + q) { -1 }
+                weights[k * 4 + q] = vw.getOrElse(v * 4 + q) { 0f }
+            }
+        }
+        return Prepared(data, mats, tris, verts, uvs, textures, alpha, bones, weights)
     }
 
     /** Hair and similar: tint color, with the mask channel as alpha. */
@@ -216,6 +278,50 @@ object ModelExporter {
                 putF(p.uvs[k * 2]); putF(1f - p.uvs[k * 2 + 1])
             }
             flush()
+            // Skeleton: joint 0 is a root at the origin, joint k+1 is scene bone k.
+            val skinned = p.bones != null && p.weights != null && scene.bones.isNotEmpty()
+            var jointView = -1
+            var weightView = -1
+            var ibmView = -1
+            val heads = scene.bones.map { b ->
+                val h = if (usePose) b.poseHead else b.restHead
+                floatArrayOf(h[0], h[2], -h[1])
+            }
+            if (skinned) {
+                val bi = p.bones!!
+                val bw = p.weights!!
+                pad()
+                jointView = view(n * 8L, 34962)
+                val sb = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                val wts = FloatArray(n * 4)
+                for (k in 0 until n) {
+                    sb.clear()
+                    var sum = 0f
+                    for (q in 0 until 4) {
+                        val b = bi[k * 4 + q]
+                        val wv = if (b >= 0) bw[k * 4 + q] else 0f
+                        sb.putShort((if (b >= 0 && wv > 0f) b + 1 else 0).toShort())
+                        wts[k * 4 + q] = wv
+                        sum += wv
+                    }
+                    if (sum <= 1e-6f) { wts[k * 4] = 1f; wts[k * 4 + 1] = 0f; wts[k * 4 + 2] = 0f; wts[k * 4 + 3] = 0f }
+                    else for (q in 0 until 4) wts[k * 4 + q] /= sum
+                    bin.write(sb.array(), 0, 8)
+                    offset += 8
+                }
+                weightView = view(n * 16L, 34962)
+                for (x in wts) putF(x)
+                flush()
+                val joints = 1 + scene.bones.size
+                ibmView = view(joints * 64L, null)
+                for (j in 0 until joints) {
+                    val h = if (j == 0) floatArrayOf(0f, 0f, 0f) else heads[j - 1]
+                    val m = floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, -h[0], -h[1], -h[2], 1f)
+                    for (x in m) putF(x)
+                }
+                flush()
+            }
+
             val totalIdx = p.tris.sumOf { it.size }
             val idxView = view(totalIdx * 4L, 34963)
             for (t in p.tris) for (i in t) putI(i)
@@ -226,6 +332,18 @@ object ModelExporter {
                 .put("min", JSONArray(min.map { it.toDouble() })).put("max", JSONArray(max.map { it.toDouble() })))
             accessors.put(JSONObject().put("bufferView", nrmView).put("componentType", 5126).put("count", n).put("type", "VEC3"))
             accessors.put(JSONObject().put("bufferView", uvView).put("componentType", 5126).put("count", n).put("type", "VEC2"))
+
+            var jointsAcc = -1
+            var weightsAcc = -1
+            var ibmAcc = -1
+            if (skinned) {
+                accessors.put(JSONObject().put("bufferView", jointView).put("componentType", 5123).put("count", n).put("type", "VEC4"))
+                jointsAcc = accessors.length() - 1
+                accessors.put(JSONObject().put("bufferView", weightView).put("componentType", 5126).put("count", n).put("type", "VEC4"))
+                weightsAcc = accessors.length() - 1
+                accessors.put(JSONObject().put("bufferView", ibmView).put("componentType", 5126).put("count", 1 + scene.bones.size).put("type", "MAT4"))
+                ibmAcc = accessors.length() - 1
+            }
 
             val images = JSONArray()
             val textures = JSONArray()
@@ -256,23 +374,53 @@ object ModelExporter {
                 accessors.put(JSONObject().put("bufferView", idxView).put("byteOffset", idxOffset)
                     .put("componentType", 5125).put("count", p.tris[k].size).put("type", "SCALAR"))
                 idxOffset += p.tris[k].size * 4L
+                val attrs = JSONObject().put("POSITION", 0).put("NORMAL", 1).put("TEXCOORD_0", 2)
+                if (skinned) attrs.put("JOINTS_0", jointsAcc).put("WEIGHTS_0", weightsAcc)
                 primitives.put(JSONObject()
-                    .put("attributes", JSONObject().put("POSITION", 0).put("NORMAL", 1).put("TEXCOORD_0", 2))
+                    .put("attributes", attrs)
                     .put("indices", accessors.length() - 1)
                     .put("material", materials.length() - 1))
             }
             pad()
 
+            val nodes = JSONArray()
+            val meshNode = JSONObject().put("mesh", 0).put("name", name)
+            nodes.put(meshNode)
+            val sceneNodes = JSONArray().put(0)
+            var skins: JSONArray? = null
+            if (skinned) {
+                // Node 1 = root joint, node 2 + k = bone k. Translations are relative to the parent.
+                val children = Array(1 + scene.bones.size) { JSONArray() }
+                for ((k, b) in scene.bones.withIndex()) children[if (b.parent >= 0) b.parent + 1 else 0].put(2 + k)
+                val root = JSONObject().put("name", "Root")
+                if (children[0].length() > 0) root.put("children", children[0])
+                nodes.put(root)
+                for ((k, b) in scene.bones.withIndex()) {
+                    val h = heads[k]
+                    val ph = if (b.parent >= 0) heads[b.parent] else floatArrayOf(0f, 0f, 0f)
+                    val node = JSONObject().put("name", b.name)
+                        .put("translation", JSONArray(listOf((h[0] - ph[0]).toDouble(), (h[1] - ph[1]).toDouble(), (h[2] - ph[2]).toDouble())))
+                    if (children[k + 1].length() > 0) node.put("children", children[k + 1])
+                    nodes.put(node)
+                }
+                sceneNodes.put(1)
+                meshNode.put("skin", 0)
+                skins = JSONArray().put(JSONObject().put("name", "Armature").put("skeleton", 1)
+                    .put("joints", JSONArray((1..(1 + scene.bones.size)).toList()))
+                    .put("inverseBindMatrices", ibmAcc))
+            }
+
             val json = JSONObject()
                 .put("asset", JSONObject().put("version", "2.0").put("generator", "Blend Viewer"))
                 .put("scene", 0)
-                .put("scenes", JSONArray().put(JSONObject().put("nodes", JSONArray().put(0))))
-                .put("nodes", JSONArray().put(JSONObject().put("mesh", 0).put("name", name)))
+                .put("scenes", JSONArray().put(JSONObject().put("nodes", sceneNodes)))
+                .put("nodes", nodes)
                 .put("meshes", JSONArray().put(JSONObject().put("name", name).put("primitives", primitives)))
                 .put("accessors", accessors)
                 .put("bufferViews", views)
                 .put("buffers", JSONArray().put(JSONObject().put("byteLength", offset)))
                 .put("materials", materials)
+            if (skins != null) json.put("skins", skins)
             if (images.length() > 0) {
                 json.put("images", images).put("textures", textures)
                 json.put("samplers", JSONArray().put(JSONObject().put("magFilter", 9729).put("minFilter", 9987)
@@ -315,6 +463,31 @@ object ModelExporter {
             val bytes = s.toByteArray(Charsets.UTF_16LE)
             int(bytes.size)
             out.write(bytes)
+        }
+    }
+
+    /** BDEF1 / BDEF2 / BDEF4 depending on how many bones affect the vertex (PMX bone index = scene + 1). */
+    private fun writeWeights(w: LE, p: Prepared, k: Int) {
+        val bi = p.bones
+        val bw = p.weights
+        val used = ArrayList<Pair<Int, Float>>()
+        if (bi != null && bw != null) {
+            for (q in 0 until 4) if (bi[k * 4 + q] >= 0 && bw[k * 4 + q] > 0f) used.add((bi[k * 4 + q] + 1) to bw[k * 4 + q])
+        }
+        when (used.size) {
+            0 -> { w.byte(0); w.short(0) }
+            1 -> { w.byte(0); w.short(used[0].first) }
+            2 -> {
+                w.byte(1); w.short(used[0].first); w.short(used[1].first)
+                val sum = used[0].second + used[1].second
+                w.float(used[0].second / sum)
+            }
+            else -> {
+                w.byte(2)
+                val sum = used.sumOf { it.second.toDouble() }.toFloat()
+                for (q in 0 until 4) w.short(used.getOrNull(q)?.first ?: 0)
+                for (q in 0 until 4) w.float((used.getOrNull(q)?.second ?: 0f) / sum)
+            }
         }
     }
 
@@ -363,8 +536,7 @@ object ModelExporter {
             w.float(p.data[o] * scale); w.float(p.data[o + 2] * scale); w.float(p.data[o + 1] * scale)
             w.float(p.data[o + 3]); w.float(p.data[o + 5]); w.float(p.data[o + 4])
             w.float(p.uvs[k * 2]); w.float(1f - p.uvs[k * 2 + 1])
-            w.byte(0) // BDEF1
-            w.short(0)
+            writeWeights(w, p, k)
             w.float(1f) // edge scale
         }
 
@@ -403,20 +575,37 @@ object ModelExporter {
             w.int(p.tris[k].size)
         }
 
-        // One root bone so MMD can load and move the model.
-        w.int(1)
+        // Bones: a root ("center") first, then the armature, parents before children.
+        val bones = scene.bones
+        w.int(1 + bones.size)
         w.text("センター"); w.text("center")
         w.float(0f); w.float(0f); w.float(0f)
         w.short(-1) // parent
         w.int(0) // layer
         w.short(0x0002 or 0x0004 or 0x0008 or 0x0010) // rotate, move, visible, operable
         w.float(0f); w.float(scale); w.float(0f) // tail offset
+        for (b in bones) {
+            val h = if (usePose) b.poseHead else b.restHead
+            val t = if (usePose) b.poseTail else b.restTail
+            w.text(b.name); w.text(b.name)
+            w.float(h[0] * scale); w.float(h[2] * scale); w.float(h[1] * scale)
+            w.short(if (b.parent >= 0) b.parent + 1 else 0)
+            w.int(0)
+            w.short(0x0002 or 0x0008 or 0x0010 or (if (b.parent < 0) 0x0004 else 0))
+            w.float((t[0] - h[0]) * scale); w.float((t[2] - h[2]) * scale); w.float((t[1] - h[1]) * scale)
+        }
 
         w.int(0) // morphs
 
-        w.int(2) // display frames
+        w.int(if (bones.isEmpty()) 2 else 3) // display frames
         w.text("Root"); w.text("Root"); w.byte(1); w.int(1); w.byte(0); w.short(0)
         w.text("表情"); w.text("Exp"); w.byte(1); w.int(0)
+        // (Armature bones are listed in a normal display frame so MMD can select them.)
+
+        if (bones.isNotEmpty()) {
+            w.text("Bones"); w.text("Bones"); w.byte(0); w.int(bones.size)
+            for (k in bones.indices) { w.byte(0); w.short(k + 1) }
+        }
 
         w.int(0) // rigid bodies
         w.int(0) // joints

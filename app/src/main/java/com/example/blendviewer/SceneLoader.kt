@@ -35,6 +35,16 @@ class SceneMaterial(
     var info: String = "",
 )
 
+/** An armature bone; [parent] is an index into the bone list or -1. */
+class SceneBone(
+    val name: String,
+    val parent: Int,
+    val restHead: FloatArray,
+    val restTail: FloatArray,
+    val poseHead: FloatArray,
+    val poseTail: FloatArray,
+)
+
 /** A run of triangles in the index buffer that share one material. */
 class DrawBatch(val first: Int, val count: Int, val material: Int)
 
@@ -54,6 +64,11 @@ class SceneMesh(
     val notes: List<String>,
     /** Same layout as [vertices], with the armature's saved pose applied; null if no pose. */
     val posedVertices: FloatArray? = null,
+    /** Armature bones (world space, Blender axes). Only filled when loading for export. */
+    val bones: List<SceneBone> = emptyList(),
+    /** Per vertex: 4 bone indices (-1 = none) and 4 weights. Only filled when loading for export. */
+    val vertBones: IntArray? = null,
+    val vertWeights: FloatArray? = null,
 ) {
     companion object {
         const val FLOATS_PER_VERTEX = 8
@@ -71,6 +86,7 @@ object SceneLoader {
 
     private const val OB_MESH = 1
     private const val OB_ARMATURE = 25
+    private const val PARBONE = 7
     private const val CD_MDEFORMVERT = 2
     private const val CD_MVERT = 0
     private const val CD_MLOOPUV = 16
@@ -116,9 +132,16 @@ object SceneLoader {
 
     private class Candidate(val image: Long, val name: String, val target: String, val score: Int)
 
-    fun load(bf: BlendFile, cacheDir: File? = null): SceneMesh = Loader(bf, cacheDir).run()
+    /** [withSkin]: also collect bones and per-vertex weights (for export). */
+    fun load(bf: BlendFile, cacheDir: File? = null, withSkin: Boolean = false): SceneMesh =
+        Loader(bf, cacheDir, withSkin).run()
 
-    private class Loader(val bf: BlendFile, cacheRoot: File?) {
+    private class SkinResult(val posed: FloatArray?, val boneIdx: IntArray?, val boneW: FloatArray?)
+
+    private class Loader(val bf: BlendFile, cacheRoot: File?, val withSkin: Boolean) {
+        val bones = ArrayList<SceneBone>()
+        val armBoneMaps = HashMap<Long, Map<String, Int>>()
+
         /** Folder for baked textures of this particular file, or null. */
         val bakeDir: File? = cacheRoot?.let { root ->
             try {
@@ -163,7 +186,7 @@ object SceneLoader {
                 }
             }
 
-            val out = Builder()
+            val out = Builder(withSkin)
             var shown = 0
             var failed = 0
             var noUv = 0
@@ -181,13 +204,13 @@ object SceneLoader {
                     val slots = materialSlots(ob, obAddr, me, meAddr).map { material(it) }
                         .ifEmpty { listOf(material(0L)) }
                     val m = worldMatrix(bf, ob, 0)
-                    val posed = try {
-                        posedPositions(ob, obAddr, me, meAddr, mesh, m)
+                    val skin = try {
+                        skinObject(ob, obAddr, me, meAddr, mesh, m)
                     } catch (e: Exception) {
                         null
                     }
-                    if (posed != null) anyPose = true
-                    val complete = appendObject(mesh, m, slots, out, batches, posed)
+                    if (skin?.posed != null) anyPose = true
+                    val complete = appendObject(mesh, m, slots, out, batches, skin?.posed, skin?.boneIdx, skin?.boneW)
                     shown++
                     if (!complete) {
                         notes.add("The model is very large, so only part of it is shown.")
@@ -220,6 +243,9 @@ object SceneLoader {
                 out.v, out.vc, out.idx, out.ic, out.min, out.max, shown,
                 materials, batches, textured, notes,
                 if (anyPose) out.p else null,
+                bones,
+                if (withSkin) out.bi else null,
+                if (withSkin) out.bw else null,
             )
         }
 
@@ -338,17 +364,73 @@ object SceneLoader {
 
         // ------------------------------------------------------------ armature pose
 
-        /** Vertex positions in world space with the armature's saved pose applied, or null. */
-        fun posedPositions(ob: SView, obAddr: Long, me: SView, meAddr: Long, mesh: RawMesh, meshWorld: FloatArray): FloatArray? {
+        private fun xform(m: FloatArray, v: FloatArray) = floatArrayOf(
+            m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12],
+            m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13],
+            m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14],
+        )
+
+        /** Registers all bones of an armature object (parents first); returns name -> bone index. */
+        fun armatureBones(armAddr: Long): Map<String, Int> {
+            armBoneMaps[armAddr]?.let { return it }
+            val map = HashMap<String, Int>()
+            armBoneMaps[armAddr] = map
+            val arm = bf.viewAt(armAddr) ?: return map
+            val armWorld = worldMatrix(bf, arm, 0)
+            val poseHT = bf.inOwnerOf(armAddr) {
+                val pose = bf.viewAt(arm.ptr("pose"))
+                bf.listItems(pose?.sub("chanbase")).associate {
+                    (it.str("name") ?: "") to Pair(it.floats("pose_head", 3), it.floats("pose_tail", 3))
+                }
+            }
+            val armData = arm.ptr("data")
+            bf.inOwnerOf(armData) {
+                fun walk(list: SView?, parent: Int, depth: Int) {
+                    if (depth > 64) return
+                    for (bone in bf.listItems(list)) {
+                        val name = bone.str("name") ?: ""
+                        val rh = xform(armWorld, bone.floats("arm_head", 3))
+                        val rt = xform(armWorld, bone.floats("arm_tail", 3))
+                        val pht = poseHT[name]
+                        val ph = pht?.first?.let { xform(armWorld, it) } ?: rh
+                        val pt = pht?.second?.let { xform(armWorld, it) } ?: rt
+                        bones.add(SceneBone(name, parent, rh, rt, ph, pt))
+                        val idx = bones.size - 1
+                        if (!map.containsKey(name)) map[name] = idx
+                        walk(bone.sub("childbase"), idx, depth + 1)
+                    }
+                }
+                walk(bf.viewAt(armData)?.sub("bonebase"), -1, 0)
+            }
+            return map
+        }
+
+        /**
+         * Armature deformation for a mesh object: positions with the saved pose (null if the
+         * pose doesn't move it) and, when [withSkin], up to 4 bone weights per vertex.
+         */
+        fun skinObject(ob: SView, obAddr: Long, me: SView, meAddr: Long, mesh: RawMesh, meshWorld: FloatArray): SkinResult? {
+            val nv = mesh.positions.size / 3
+            val par = ob.ptr("parent")
+            val parOb = if (par != 0L) bf.viewAt(par) else null
+
+            // Parented straight to a bone (earrings, accessories): follow that bone fully.
+            if (withSkin && parOb != null && parOb.int("type") == OB_ARMATURE && ob.int("partype") == PARBONE) {
+                val bi = armatureBones(par)[ob.str("parsubstr") ?: ""]
+                if (bi != null) {
+                    val idx = IntArray(nv * 4) { -1 }
+                    val w = FloatArray(nv * 4)
+                    for (k in 0 until nv) { idx[k * 4] = bi; w[k * 4] = 1f }
+                    return SkinResult(null, idx, w)
+                }
+            }
+
             var armAddr = bf.inOwnerOf(obAddr) {
                 bf.listItems(ob.sub("modifiers")).firstOrNull {
                     it.def.name == "ArmatureModifierData" && (it.int("mode") and 1) != 0 && it.ptr("object") != 0L
                 }?.ptr("object") ?: 0L
             }
-            if (armAddr == 0L) {
-                val par = ob.ptr("parent")
-                if (par != 0L && bf.viewAt(par)?.int("type") == OB_ARMATURE) armAddr = par
-            }
+            if (armAddr == 0L && parOb != null && parOb.int("type") == OB_ARMATURE) armAddr = par
             if (armAddr == 0L) return null
             val arm = bf.viewAt(armAddr) ?: return null
 
@@ -356,7 +438,6 @@ object SceneLoader {
                 val pose = bf.viewAt(arm.ptr("pose"))
                 bf.listItems(pose?.sub("chanbase")).associate { (it.str("name") ?: "") to it.floats("pose_mat", 16) }
             }
-            if (poseMats.isEmpty()) return null
             val armData = arm.ptr("data")
             val restMats = HashMap<String, FloatArray>()
             bf.inOwnerOf(armData) {
@@ -378,7 +459,6 @@ object SceneLoader {
             val armInv = FloatArray(16)
             if (!Matrix.invertM(armInv, 0, armWorld, 0)) return null
             val toArm = mul(armInv, meshWorld)
-            // Per vertex group: mesh local -> posed world.
             val groupMats = Array(groupNames.size) { g ->
                 val pm = poseMats[groupNames[g]]
                 val rm = restMats[groupNames[g]]
@@ -387,37 +467,76 @@ object SceneLoader {
                     if (!Matrix.invertM(ri, 0, rm, 0)) null else mul(armWorld, mul(pm, mul(ri, toArm)))
                 }
             }
-            if (groupMats.all { it == null }) return null
 
-            val nv = mesh.positions.size / 3
             val dv = bf.inOwnerOf(meAddr) { readDeformVerts(me, nv) } ?: return null
             val (offs, groups, weights) = dv
             val pos = mesh.positions
-            val out = FloatArray(nv * 3)
-            var maxDelta = 0f
-            for (k in 0 until nv) {
-                val x = pos[k * 3]; val y = pos[k * 3 + 1]; val z = pos[k * 3 + 2]
-                val rx = meshWorld[0] * x + meshWorld[4] * y + meshWorld[8] * z + meshWorld[12]
-                val ry = meshWorld[1] * x + meshWorld[5] * y + meshWorld[9] * z + meshWorld[13]
-                val rz = meshWorld[2] * x + meshWorld[6] * y + meshWorld[10] * z + meshWorld[14]
-                var sx = 0f; var sy = 0f; var sz = 0f; var sw = 0f
-                for (t in offs[k] until offs[k + 1]) {
-                    val w = weights[t]
-                    if (w <= 0f) continue
-                    val mm = groupMats.getOrNull(groups[t]) ?: continue
-                    sx += w * (mm[0] * x + mm[4] * y + mm[8] * z + mm[12])
-                    sy += w * (mm[1] * x + mm[5] * y + mm[9] * z + mm[13])
-                    sz += w * (mm[2] * x + mm[6] * y + mm[10] * z + mm[14])
-                    sw += w
+
+            // Saved pose.
+            var posedOut: FloatArray? = null
+            if (groupMats.any { it != null }) {
+                val out = FloatArray(nv * 3)
+                var maxDelta = 0f
+                for (k in 0 until nv) {
+                    val x = pos[k * 3]; val y = pos[k * 3 + 1]; val z = pos[k * 3 + 2]
+                    val rx = meshWorld[0] * x + meshWorld[4] * y + meshWorld[8] * z + meshWorld[12]
+                    val ry = meshWorld[1] * x + meshWorld[5] * y + meshWorld[9] * z + meshWorld[13]
+                    val rz = meshWorld[2] * x + meshWorld[6] * y + meshWorld[10] * z + meshWorld[14]
+                    var sx = 0f; var sy = 0f; var sz = 0f; var sw = 0f
+                    for (t in offs[k] until offs[k + 1]) {
+                        val w = weights[t]
+                        if (w <= 0f) continue
+                        val mm = groupMats.getOrNull(groups[t]) ?: continue
+                        sx += w * (mm[0] * x + mm[4] * y + mm[8] * z + mm[12])
+                        sy += w * (mm[1] * x + mm[5] * y + mm[9] * z + mm[13])
+                        sz += w * (mm[2] * x + mm[6] * y + mm[10] * z + mm[14])
+                        sw += w
+                    }
+                    if (sw > 1e-6f) {
+                        out[k * 3] = sx / sw; out[k * 3 + 1] = sy / sw; out[k * 3 + 2] = sz / sw
+                    } else {
+                        out[k * 3] = rx; out[k * 3 + 1] = ry; out[k * 3 + 2] = rz
+                    }
+                    maxDelta = maxOf(maxDelta, abs(out[k * 3] - rx), abs(out[k * 3 + 1] - ry), abs(out[k * 3 + 2] - rz))
                 }
-                if (sw > 1e-6f) {
-                    out[k * 3] = sx / sw; out[k * 3 + 1] = sy / sw; out[k * 3 + 2] = sz / sw
-                } else {
-                    out[k * 3] = rx; out[k * 3 + 1] = ry; out[k * 3 + 2] = rz
-                }
-                maxDelta = maxOf(maxDelta, abs(out[k * 3] - rx), abs(out[k * 3 + 1] - ry), abs(out[k * 3 + 2] - rz))
+                if (maxDelta > 1e-4f) posedOut = out
             }
-            return if (maxDelta > 1e-4f) out else null
+
+            // Bone weights: the 4 strongest bone groups per vertex, normalized.
+            var idxOut: IntArray? = null
+            var wOut: FloatArray? = null
+            if (withSkin) {
+                val boneMap = armatureBones(armAddr)
+                val groupBone = IntArray(groupNames.size) { boneMap[groupNames[it]] ?: -1 }
+                val bi = IntArray(nv * 4) { -1 }
+                val bw = FloatArray(nv * 4)
+                for (k in 0 until nv) {
+                    for (t in offs[k] until offs[k + 1]) {
+                        val g = groups[t]
+                        val w = weights[t]
+                        if (w <= 0f || g !in groupBone.indices || groupBone[g] < 0) continue
+                        val b = groupBone[g]
+                        // Same bone listed twice: add up.
+                        var slot = -1
+                        for (q in 0 until 4) if (bi[k * 4 + q] == b) slot = q
+                        if (slot >= 0) { bw[k * 4 + slot] += w; continue }
+                        // Otherwise take an empty slot or replace the weakest.
+                        var weakest = 0
+                        for (q in 1 until 4) if (bw[k * 4 + q] < bw[k * 4 + weakest]) weakest = q
+                        if (bi[k * 4 + weakest] < 0 || bw[k * 4 + weakest] < w) {
+                            bi[k * 4 + weakest] = b
+                            bw[k * 4 + weakest] = w
+                        }
+                    }
+                    var sum = 0f
+                    for (q in 0 until 4) if (bi[k * 4 + q] >= 0) sum += bw[k * 4 + q]
+                    if (sum > 1e-6f) for (q in 0 until 4) bw[k * 4 + q] /= sum
+                }
+                idxOut = bi
+                wOut = bw
+            }
+            if (posedOut == null && idxOut == null) return null
+            return SkinResult(posedOut, idxOut, wOut)
         }
 
         /** Vertex group weights: per-vertex offsets into parallel group/weight arrays. */
@@ -1169,7 +1288,10 @@ object SceneLoader {
 
     // ---------------------------------------------------------------- building
 
-    private class Builder {
+    private class Builder(val withSkin: Boolean) {
+        /** Per vertex: 4 bone indices and 4 weights (only when [withSkin]). */
+        var bi = IntArray(if (withSkin) 4 * 65536 else 0)
+        var bw = FloatArray(if (withSkin) 4 * 65536 else 0)
         var v = FloatArray(SceneMesh.FLOATS_PER_VERTEX * 65536)
         /** Posed copy of [v] (same layout). */
         var p = FloatArray(SceneMesh.FLOATS_PER_VERTEX * 65536)
@@ -1179,7 +1301,20 @@ object SceneLoader {
         val min = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
         val max = floatArrayOf(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
 
-        fun addVertex(rest: FloatArray, rn: FloatArray, posed: FloatArray, pn: FloatArray, i: Int, u: Float, w: Float): Int {
+        fun addVertex(
+            rest: FloatArray, rn: FloatArray, posed: FloatArray, pn: FloatArray, i: Int, u: Float, w: Float,
+            skinIdx: IntArray?, skinW: FloatArray?,
+        ): Int {
+            if (withSkin) {
+                if ((vc + 1) * 4 > bi.size) {
+                    bi = bi.copyOf(bi.size * 2)
+                    bw = bw.copyOf(bw.size * 2)
+                }
+                for (q in 0 until 4) {
+                    bi[vc * 4 + q] = if (skinIdx != null) skinIdx[i * 4 + q] else -1
+                    bw[vc * 4 + q] = if (skinW != null) skinW[i * 4 + q] else 0f
+                }
+            }
             val f = SceneMesh.FLOATS_PER_VERTEX
             if ((vc + 1) * f > v.size) {
                 v = v.copyOf(v.size * 2)
@@ -1213,6 +1348,8 @@ object SceneLoader {
         out: Builder,
         batches: MutableList<DrawBatch>,
         posed: FloatArray?,
+        skinIdx: IntArray?,
+        skinW: FloatArray?,
     ): Boolean {
         val pos = mesh.positions
         val nv = pos.size / 3
@@ -1299,7 +1436,7 @@ object SceneLoader {
                     val vi = corners[c]
                     val u = if (uv != null && c * 2 + 1 < uv.size) uv[c * 2] else 0f
                     val w = if (uv != null && c * 2 + 1 < uv.size) uv[c * 2 + 1] else 0f
-                    out.addVertex(wp, vn, pp, pn, vi, u, w)
+                    out.addVertex(wp, vn, pp, pn, vi, u, w, skinIdx, skinW)
                 }
                 for (k in 1 until n - 1) out.addTriangle(base, base + k, base + k + 1)
                 if (out.ic / 3 >= MAX_TRIANGLES) {

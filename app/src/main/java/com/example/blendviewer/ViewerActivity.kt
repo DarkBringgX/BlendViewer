@@ -335,7 +335,7 @@ class ViewerActivity : Activity() {
         Thread {
             val result = runCatching {
                 // Reload so textures are available on the CPU (the view already sent them to the GPU).
-                val scene = BlendFile.open(File(path)).use { SceneLoader.load(it, cacheDir) }
+                val scene = BlendFile.open(File(path)).use { SceneLoader.load(it, cacheDir, withSkin = true) }
                 val vis = visible?.takeIf { it.size == scene.materials.size }
                 val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("Couldn't write the file.")
                 out.use {
