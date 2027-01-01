@@ -1,6 +1,10 @@
 package com.example.blendviewer
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import android.graphics.Color
 import android.opengl.GLSurfaceView
 import android.os.Bundle
@@ -28,6 +32,11 @@ class ViewerActivity : Activity() {
     private lateinit var spinner: ProgressBar
     private lateinit var materialsButton: Button
     private lateinit var poseButton: Button
+    private lateinit var exportButton: Button
+    private var blendPath: String? = null
+    private var materialVisible: BooleanArray? = null
+    private var pendingFormat = ""
+    @Volatile private var exporting = false
     private var poseOn = false
     private lateinit var materialsPanel: ScrollView
     private lateinit var materialsText: TextView
@@ -41,6 +50,7 @@ class ViewerActivity : Activity() {
         super.onCreate(savedInstanceState)
         title = intent.getStringExtra(EXTRA_TITLE) ?: "3D view"
         val path = intent.getStringExtra(EXTRA_PATH)
+        blendPath = path
         val pad = (12 * resources.displayMetrics.density).toInt()
 
         glView = GLSurfaceView(this).apply {
@@ -119,6 +129,12 @@ class ViewerActivity : Activity() {
             addView(shine, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
+        exportButton = Button(this).apply {
+            text = "Export"
+            visibility = View.GONE
+            setOnClickListener { chooseFormat() }
+        }
+
         val root = FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(glView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -131,6 +147,9 @@ class ViewerActivity : Activity() {
                 setMargins(pad, pad, pad, pad)
             })
             addView(poseButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(pad, pad, pad, pad)
+            })
+            addView(exportButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 setMargins(pad, pad, pad, pad)
             })
             addView(shineRow, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
@@ -175,6 +194,7 @@ class ViewerActivity : Activity() {
         val matTris = IntArray(scene.materials.size)
         for (b in scene.batches) if (b.material in matTris.indices) matTris[b.material] += b.count / 3
         val visible = BooleanArray(scene.materials.size) { !scene.materials[it].hidden }
+        materialVisible = visible
         renderer.setVisibility(visible)
         val pad = (12 * resources.displayMetrics.density).toInt()
         for ((i, m) in scene.materials.withIndex()) {
@@ -201,6 +221,7 @@ class ViewerActivity : Activity() {
             })
         }
         materialsButton.visibility = View.VISIBLE
+        exportButton.visibility = View.VISIBLE
         if (scene.posedVertices != null) {
             // Blender shows the saved pose by default.
             poseOn = true
@@ -267,6 +288,78 @@ class ViewerActivity : Activity() {
         }
     }
 
+    private fun baseName(): String =
+        (title?.toString() ?: "model").substringBeforeLast('.').ifBlank { "model" }
+
+    private fun chooseFormat() {
+        if (exporting) {
+            Toast.makeText(this, "An export is already running.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val options = arrayOf(
+            "GLB (glTF) — one file, opens in most 3D apps",
+            "PMX for MikuMikuDance — zip with textures",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Export what's shown")
+            .setItems(options) { _, which ->
+                pendingFormat = if (which == 0) "glb" else "pmx"
+                val (mime, name) = if (which == 0) "model/gltf-binary" to "${baseName()}.glb"
+                else "application/zip" to "${baseName()}_pmx.zip"
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType(mime)
+                    .putExtra(Intent.EXTRA_TITLE, name)
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQUEST_EXPORT)
+            }
+            .show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_EXPORT && resultCode == RESULT_OK) data?.data?.let { export(it, pendingFormat) }
+    }
+
+    private fun export(uri: Uri, format: String) {
+        val path = blendPath ?: return
+        val visible = materialVisible?.copyOf()
+        val pose = poseOn
+        val name = baseName()
+        exporting = true
+        exportButton.isEnabled = false
+        exportButton.text = "Exporting…"
+        Toast.makeText(this, "Exporting… this can take a minute for big models.", Toast.LENGTH_LONG).show()
+        Thread {
+            val result = runCatching {
+                // Reload so textures are available on the CPU (the view already sent them to the GPU).
+                val scene = BlendFile.open(File(path)).use { SceneLoader.load(it, cacheDir) }
+                val vis = visible?.takeIf { it.size == scene.materials.size }
+                val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("Couldn't write the file.")
+                out.use {
+                    if (format == "glb") ModelExporter.writeGlb(scene, pose, vis, name, it, cacheDir)
+                    else ModelExporter.writePmxZip(scene, pose, vis, name, it)
+                }
+                scene.materials.forEach { m -> m.texture?.recycle(); m.texture = null }
+            }
+            runOnUiThread {
+                exporting = false
+                if (isDestroyed) return@runOnUiThread
+                exportButton.isEnabled = true
+                exportButton.text = "Export"
+                result.fold(
+                    onSuccess = { Toast.makeText(this, "Exported.", Toast.LENGTH_LONG).show() },
+                    onFailure = {
+                        val msg = if (it is OutOfMemoryError) "not enough memory" else it.message ?: it.javaClass.simpleName
+                        Toast.makeText(this, "Export failed: $msg", Toast.LENGTH_LONG).show()
+                    },
+                )
+            }
+        }.start()
+    }
+
     override fun onPause() {
         super.onPause()
         glView.onPause()
@@ -280,6 +373,7 @@ class ViewerActivity : Activity() {
     companion object {
         const val EXTRA_PATH = "path"
         const val EXTRA_TITLE = "title"
+        private const val REQUEST_EXPORT = 7
     }
 }
 
